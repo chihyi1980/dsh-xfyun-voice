@@ -6,7 +6,8 @@
  *
  *  - `iat` (speech-to-text): browser PCM frames in, transcripts out.
  *  - `tts` (text-to-speech): `{type:"speak", id, text}` in, 16 kHz PCM frames
- *    plus `speak-start` / `speak-end` out.
+ *    plus `speak-start` / `speak-end` out. Two engines share that path: UTS
+ *    (超拟人语音合成, the `x6_`/`x5_`/`x4_` voices) and the legacy v2 service.
  *
  * Assistant replies are spoken automatically: the plugin watches durable
  * `session/event` records, buffers the assistant text of each turn, and speaks
@@ -24,15 +25,106 @@ export const ROUTE_PATH = "/xfyun-voice/ws";
 
 /**
  * Voices a browser may select. Anything else is ignored, never forwarded.
- * Only voices this account really synthesises belong here: the service silently
- * answers the same default female voice for unknown vcn values (measured: same
- * PCM md5 and 275.9 Hz F0 for x4_lingyuzhao / x5_lingxiaoyue_flow / x5_lingyuzhao
- * and others), so listing them would just mislabel that default.
+ *
+ * One list, two services: the first 61 entries are the UTS voices this account
+ * has opened in the console (the whole list, dialects included), the last 5 are
+ * the legacy v2 voices kept from 0.3. The browser's dropdown carries the same
+ * list in the same order.
+ *
+ * The `x6_` / `x5_` / `x4_` names belong to UTS (超拟人语音合成) and every other
+ * name to the legacy v2 endpoint. A name is only valid inside its own family —
+ * `aisjiuxu` does not exist on UTS and `x6_*` does not exist on v2. (`xiaoyan`
+ * is a v2 voice despite the leading x.)
+ *
+ * Only voices this account really synthesises belong here: v2 silently answers
+ * the same default female voice for unknown vcn values (measured: same PCM md5
+ * and 275.9 Hz F0 for x4_lingyuzhao / x5_lingxiaoyue_flow / x5_lingyuzhao and
+ * others), so listing them would just mislabel that default.
  */
-export const SPEAK_VOICES = ["aisjiuxu", "xiaoyan", "aisxping", "aisjinger", "aisbabyxu"];
+export const SPEAK_VOICES = [
+  "x6_lingxiaoxuan_pro",
+  "x6_lingfeiyi_pro",
+  "x4_zijin_oral",
+  "x4_ziyang_oral",
+  "x5_lingxiaotang_flow",
+  "x5_lingyuzhao_flow",
+  "x6_bokenansheng_pro",
+  "x6_cuishounvsheng_pro",
+  "x6_daqixuanchuanpiannansheng_mini",
+  "x6_dongmanshaonv_pro",
+  "x6_dudulibao_pro",
+  "x6_feizheChat_pro",
+  "x6_ganliannvxing_pro",
+  "x6_gaolengnanshen_pro",
+  "x6_gufengpangbai_pro",
+  "x6_gufengxianv_mini",
+  "x6_huajidama_pro",
+  "x6_huanlemianbao_pro",
+  "x6_huifangnv_pro",
+  "x6_huoposhaonian_pro",
+  "x6_jingqudaolannvsheng_mini",
+  "x6_kongbunvsheng_mini",
+  "x6_lingbosong_pro",
+  "x6_lingfeibo_pro",
+  "x6_lingfeihan_pro",
+  "x6_lingfeihao_pro",
+  "x6_lingxiaoli_pro",
+  "x6_lingxiaoshan_pro",
+  "x6_lingxiaoxue_pro",
+  "x6_lingxiaoying_pro",
+  "x6_lingxiaoyue_pro",
+  "x6_lingxiaoyun_pro",
+  "x6_lingxiaozhen_pro",
+  "x6_lingyouyou_pro",
+  "x6_lingyuaner_pro",
+  "x6_lingyufei_pro",
+  "x6_lingyuyan_pro",
+  "x6_pangbainan1_pro",
+  "x6_pangbainv1_pro",
+  "x6_ranzhinvdazi_pro",
+  "x6_ruyadashu_pro",
+  "x6_shibingnvsheng_mini",
+  "x6_shiwangxiaoxin_pro",
+  "x6_taiqiangnuannan_pro",
+  "x6_tiexinnanyou_mini",
+  "x6_waiguodashu_pro",
+  "x6_wennuancixingnansheng_mini",
+  "x6_wenrounansheng_mini",
+  "x6_wumeinv_pro",
+  "x6_wuyediantai_mini",
+  "x6_xiangruiyingyu_pro",
+  "x6_xiaonaigoudidi_mini",
+  "x6_xiaoqiChat_pro",
+  "x6_yingxiaonv_pro",
+  "x6_youxinanshibing_pro",
+  "x6_yulexinwennvsheng_mini",
+  "x6_zhantingnanjiedai_pro",
+  "x6_zhantingnvjiedai_pro",
+  "x6_zhuanyenanzhuchi_pro",
+  "x6_zhuanyenvzhuchi_pro",
+  "x6_zuixianlibai_pro",
+  // Legacy v2 voices: still last so an old stored choice keeps its row.
+  "aisjiuxu",
+  "xiaoyan",
+  "aisxping",
+  "aisjinger",
+  "aisbabyxu",
+];
 
-/** Speech parameters before the browser sends its own (aisjiuxu: male). */
-export const DEFAULT_SPEAK = { vcn: "aisjiuxu", speed: 65, volume: 60, pitch: 50 };
+/** Speech parameters before the browser sends its own (UTS x6: warm male). */
+export const DEFAULT_SPEAK = { vcn: "x6_wennuancixingnansheng_mini", speed: 85, volume: 60, pitch: 50 };
+
+/**
+ * Which service synthesises a voice. The UTS family is `x6_` / `x5_` / `x4_`;
+ * everything else — including the legacy `xiaoyan`, which merely happens to
+ * start with an x — goes to v2. The browser applies the same rule.
+ * @param vcn - requested voice name.
+ * @returns `"uts"` or `"v2"`.
+ */
+export function speakEngineFor(vcn) {
+  const name = typeof vcn === "string" ? vcn.trim().toLowerCase() : "";
+  return /^x\d+_/u.test(name) ? "uts" : "v2";
+}
 
 const IAT_ENDPOINTS = [
   "wss://iat-api.xfyun.cn/v2/iat",
@@ -40,6 +132,19 @@ const IAT_ENDPOINTS = [
 ];
 
 const TTS_ENDPOINT = "wss://tts-api.xfyun.cn/v2/tts";
+/** UTS is a separate service with its own request/response shape. */
+const UTS_ENDPOINT = "wss://cbm01.cn-huabei-1.xf-yun.com/v1/private/mcd9m97e6";
+/** Both engines return 16 kHz / 16 bit mono raw PCM — what the browser plays. */
+const SPEAK_SAMPLE_RATE = 16000;
+/** Voice used when UTS has to fall back to the legacy service. */
+const UTS_FALLBACK_VCN = "aisjiuxu";
+/**
+ * v2 streams while it synthesises, so 20 s covers a whole chunk. UTS answers
+ * one request with the complete audio, and a long chunk takes correspondingly
+ * longer to generate — allow for that instead of failing a healthy request.
+ */
+const TTS_TIMEOUT_MS = 20_000;
+const UTS_TIMEOUT_MS = 60_000;
 
 /** 16 kHz, 16 bit mono = 32 bytes/ms; 40 ms per frame. */
 const FRAME_BYTES = 1280;
@@ -265,22 +370,40 @@ export function splitForTts(text, maxBytes = TTS_CHUNK_BYTES) {
   return merged;
 }
 
+/** One failed synthesis attempt, tagged with the engine and its error code. */
+class SynthesisError extends Error {
+  constructor(engine, code, message) {
+    super(message);
+    this.name = "SynthesisError";
+    this.engine = engine;
+    this.code = code;
+  }
+}
+
 /**
  * One spoken reply: synthesized sentence by sentence on the same browser
  * socket, so playback starts on the first audio frame instead of the last.
+ *
+ * Exported for the self-test: it drives one utterance with settings the
+ * browser-facing whitelist would reject (to exercise the UTS → v2 fallback).
  */
-class Utterance {
-  constructor(socket, log, id, text, onDone, settings = DEFAULT_SPEAK, sessionId) {
+export class Utterance {
+  constructor(socket, log, id, text, onDone, settings = DEFAULT_SPEAK, sessionId, page) {
     this.socket = socket;
     this.log = log;
     this.id = id;
     /** Session this reply belongs to; the browser ignores other sessions' replies. */
     this.sessionId = sessionId;
+    /** Document id of the connection this reply is announced on, for the journal. */
+    this.page = page;
     this.chunks = splitForTts(cleanForSpeech(text).slice(0, MAX_SPEAK_CHARS));
     this.onDone = onDone;
     // Snapshot: changing the settings mid-reply must not split one utterance
     // across two voices.
     this.settings = { ...settings };
+    /** Engine and playback rate announced to the browser with `speak-start`. */
+    this.engine = speakEngineFor(this.settings.vcn);
+    this.sampleRate = SPEAK_SAMPLE_RATE;
     this.cancelled = false;
     this.started = false;
     this.finished = false;
@@ -304,10 +427,18 @@ class Utterance {
       return;
     }
     this.started = true;
+    /** Wall clock of the first byte requested, for the end-of-reply rate. */
+    this.startedAt = Date.now();
     this.log?.info?.(
-      `xfyun-voice: speak.start id=${this.id} chunks=${this.chunks.length} bytes=${this.sentBytes}`,
+      `xfyun-voice: speak.start id=${this.id} pages=${this.page ?? "-"} engine=${this.engine} vcn=${this.settings.vcn} chunks=${this.chunks.length} bytes=${this.sentBytes}`,
     );
-    this.send({ type: "speak-start", id: this.id, session: this.sessionId });
+    this.send({
+      type: "speak-start",
+      id: this.id,
+      session: this.sessionId,
+      engine: this.engine,
+      sampleRate: this.sampleRate,
+    });
     void this.run();
   }
 
@@ -327,13 +458,136 @@ class Utterance {
     this.finish();
   }
 
+  /** Speak one chunk with whichever engine owns the selected voice. */
   speakChunk(text) {
+    return this.engine === "uts" ? this.speakUts(text) : this.speakV2(text, this.settings.vcn);
+  }
+
+  /**
+   * UTS, then the legacy service on any failure.
+   *
+   * A voice this account cannot synthesise must not silence the reply: retry
+   * once on v2 with a known-good voice, and if that fails too drop only this
+   * chunk — the ones after it are still spoken, so the reply never goes mute
+   * for the rest of the turn.
+   */
+  async speakUts(text) {
+    try {
+      await this.runSocket({
+        engine: "uts",
+        endpoint: UTS_ENDPOINT,
+        timeoutMs: UTS_TIMEOUT_MS,
+        body: {
+          header: { app_id: this.creds.appid, status: 2 },
+          parameter: {
+            oral: { oral_level: "mid", spark_assist: 0 },
+            tts: {
+              vcn: this.settings.vcn,
+              speed: this.settings.speed,
+              volume: this.settings.volume,
+              pitch: this.settings.pitch,
+              bgs: 0,
+              reg: 0,
+              rdn: 0,
+              rhy: 0,
+              audio: {
+                encoding: "raw",
+                sample_rate: this.sampleRate,
+                channels: 1,
+                bit_depth: 16,
+                frame_size: 0,
+              },
+            },
+          },
+          payload: {
+            text: {
+              encoding: "utf8",
+              compress: "raw",
+              format: "plain",
+              status: 2,
+              seq: 0,
+              // UTS rejects plain text with 10163; the field must be base64.
+              text: Buffer.from(text, "utf8").toString("base64"),
+            },
+          },
+        },
+        onMessage: (message, emit) => {
+          const code = message.header?.code;
+          if (code !== undefined && code !== 0) {
+            throw new SynthesisError("uts", code, message.header?.message ?? "");
+          }
+          const audio = message.payload?.audio?.audio;
+          if (typeof audio === "string" && audio !== "") emit(Buffer.from(audio, "base64"));
+          return message.payload?.audio?.status === 2;
+        },
+      });
+      return;
+    } catch (error) {
+      // Cancelling is not a fault: the caller closes the socket on purpose.
+      if (this.cancelled) throw error;
+      // A rejected vcn comes back with the whole 100-voice whitelist attached;
+      // 200 characters identify the failure without flooding the journal.
+      this.log?.warn?.(
+        `xfyun-voice: speak.uts-fail id=${this.id} code=${error?.code ?? "?"} msg=${messageOf(error).slice(0, 200)}`,
+      );
+    }
+    try {
+      await this.speakV2(text, UTS_FALLBACK_VCN);
+      this.log?.info?.(`xfyun-voice: speak.uts-fallback id=${this.id} engine=v2 vcn=${UTS_FALLBACK_VCN}`);
+    } catch (error) {
+      if (this.cancelled) return;
+      this.log?.warn?.(
+        `xfyun-voice: speak.fail id=${this.id} engine=v2 code=${error?.code ?? "?"} msg=${messageOf(error).slice(0, 200)}`,
+      );
+    }
+  }
+
+  /** One v2 request: the service streams the audio of the whole chunk. */
+  speakV2(text, vcn) {
+    return this.runSocket({
+      engine: "v2",
+      endpoint: TTS_ENDPOINT,
+      timeoutMs: TTS_TIMEOUT_MS,
+      body: {
+        common: { app_id: this.creds.appid },
+        business: {
+          aue: "raw",
+          auf: `audio/L16;rate=${this.sampleRate}`,
+          vcn,
+          tte: "UTF8",
+          speed: this.settings.speed,
+          volume: this.settings.volume,
+          pitch: this.settings.pitch,
+        },
+        data: { status: 2, text: Buffer.from(text, "utf8").toString("base64") },
+      },
+      onMessage: (message, emit) => {
+        if (message.code !== undefined && message.code !== 0) {
+          throw new SynthesisError("v2", message.code, message.message ?? "");
+        }
+        const audio = message.data?.audio;
+        if (typeof audio === "string" && audio !== "") emit(Buffer.from(audio, "base64"));
+        return message.data?.status === 2;
+      },
+    });
+  }
+
+  /**
+   * Drive one signed synthesis socket to completion.
+   * @param options.endpoint - upstream wss URL (signed here).
+   * @param options.engine - `"uts"` / `"v2"`, for error reporting.
+   * @param options.body - request payload sent once the socket opens.
+   * @param options.timeoutMs - how long the whole attempt may take.
+   * @param options.onMessage - `(message, emit)`; returns true on the final frame.
+   * @returns resolves when the service signals the end of the audio.
+   */
+  runSocket({ endpoint, engine, body, timeoutMs, onMessage }) {
     return new Promise((resolve, reject) => {
       let socket;
       try {
-        socket = new WebSocket(signedUrl(TTS_ENDPOINT, this.creds));
+        socket = new WebSocket(signedUrl(endpoint, this.creds));
       } catch (error) {
-        reject(error);
+        reject(new SynthesisError(engine, "sign", messageOf(error)));
         return;
       }
       this.upstream = socket;
@@ -351,28 +605,19 @@ class Utterance {
         if (error) reject(error);
         else resolve();
       };
-      const timer = setTimeout(() => done(new Error("tts timeout")), 20_000);
+      const fail = (code, message) => done(new SynthesisError(engine, code, message));
+      const timer = setTimeout(() => fail("timeout", "no audio end"), timeoutMs);
       timer.unref?.();
       socket.onopen = () => {
         if (this.cancelled) {
-          done(new Error("cancelled"));
+          fail("cancelled", "cancelled");
           return;
         }
-        socket.send(
-          JSON.stringify({
-            common: { app_id: this.creds.appid },
-            business: {
-              aue: "raw",
-              auf: "audio/L16;rate=16000",
-              vcn: this.settings.vcn,
-              tte: "UTF8",
-              speed: this.settings.speed,
-              volume: this.settings.volume,
-              pitch: this.settings.pitch,
-            },
-            data: { status: 2, text: Buffer.from(text, "utf8").toString("base64") },
-          }),
-        );
+        try {
+          socket.send(JSON.stringify(body));
+        } catch (error) {
+          fail("send", messageOf(error));
+        }
       };
       socket.onmessage = (event) => {
         const raw = typeof event.data === "string" ? event.data : String(event.data ?? "");
@@ -382,16 +627,21 @@ class Utterance {
         } catch {
           return;
         }
-        if (message.code !== undefined && message.code !== 0) {
-          done(new Error(`tts code=${message.code} ${message.message ?? ""}`));
+        let ended;
+        try {
+          ended = onMessage(message, (buffer) => this.emitAudio(buffer));
+        } catch (error) {
+          done(
+            error instanceof SynthesisError
+              ? error
+              : new SynthesisError(engine, "handler", messageOf(error)),
+          );
           return;
         }
-        const audio = message.data?.audio;
-        if (typeof audio === "string" && audio !== "") this.emitAudio(Buffer.from(audio, "base64"));
-        if (message.data?.status === 2) done();
+        if (ended) done();
       };
-      socket.onerror = () => done(new Error("tts socket error"));
-      socket.onclose = () => done(new Error("tts socket closed"));
+      socket.onerror = () => fail("socket", "socket error");
+      socket.onclose = () => fail("closed", "socket closed before end");
     });
   }
 
@@ -418,8 +668,13 @@ class Utterance {
       this.carry = Buffer.alloc(0);
     }
     if (this.started) this.send({ type: "speak-end", id: this.id });
+    const wall = this.startedAt === undefined ? 0 : (Date.now() - this.startedAt) / 1000;
+    // Audio seconds delivered per wall second. Below 1 the upstream streamed
+    // slower than real time, which is what empties the browser's buffer
+    // mid-reply; the client reports the same condition as `play.starve`.
+    const rt = wall > 0 ? this.sentBytes / 32000 / wall : 0;
     this.log?.info?.(
-      `xfyun-voice: speak.end id=${this.id} cancelled=${this.cancelled} bytes=${this.sentBytes} sec=${(this.sentBytes / 32000).toFixed(1)}`,
+      `xfyun-voice: speak.end id=${this.id} cancelled=${this.cancelled} bytes=${this.sentBytes} sec=${(this.sentBytes / 32000).toFixed(1)} rt=${rt.toFixed(2)}`,
     );
     this.onDone?.();
   }
@@ -769,13 +1024,18 @@ class Take {
  * @param cid - short stable id assigned by the gateway (`c1`, `c2`, …).
  * @returns the connection state plus its teardown.
  */
-function attachConnection(socket, logger, onClose, cid) {
+function attachConnection(socket, logger, onClose, cid, page) {
   let current;
   /** Diagnostic counters for inbound audio: frame count is binary-message count. */
   const stats = { frames: 0, bytes: 0 };
   const state = {
     /** Short stable id, carried by every journal line about this connection. */
     cid,
+    /**
+     * Document id from the upgrade query string. Two connections with the same
+     * page come from one document (the bundle ran twice), not from two tabs.
+     */
+    page,
     /** When the connection was accepted; tie-break when two are equally fresh. */
     openedAt: Date.now(),
     /** When the last inbound message arrived; the speak fallback prefers the freshest. */
@@ -815,6 +1075,7 @@ function attachConnection(socket, logger, onClose, cid) {
       },
       state.speakSettings,
       sessionId,
+      state.page,
     );
     state.utterance = utterance;
     utterance.start();
@@ -970,6 +1231,27 @@ function attachConnection(socket, logger, onClose, cid) {
 }
 
 /**
+ * Read the `page` id from an upgrade request URL.
+ *
+ * Only the query string is consulted, and only this one parameter is kept:
+ * the rest may carry credentials and must never be logged.
+ * @param rawUrl - `req.url` of the upgrade request.
+ * @returns the page id, or undefined when the client is too old to send one.
+ */
+function pageFromUrl(rawUrl) {
+  const text = String(rawUrl ?? "");
+  const at = text.indexOf("?");
+  if (at < 0) return undefined;
+  try {
+    const page = new URLSearchParams(text.slice(at + 1)).get("page");
+    if (typeof page !== "string" || page === "") return undefined;
+    return page.slice(0, 64);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Build the upgrade handler. Exported so the self-test can mount the same code
  * on a bare node http server.
  * @param options - optional logger and admission check.
@@ -985,6 +1267,7 @@ export function createGateway(options = {}) {
   const handleUpgrade = (req, socket, head) => {
     // Only the path is logged: the query string may carry credentials.
     const path = String(req?.url ?? "").split("?")[0];
+    const page = pageFromUrl(req?.url);
     const rejection = admit?.(req);
     if (rejection !== undefined && rejection !== null) {
       const reason = rejection === 401 ? "Unauthorized" : "Forbidden";
@@ -1006,10 +1289,23 @@ export function createGateway(options = {}) {
     const attached = attachConnection(connection, logger, (closed) => {
       connections.delete(closed);
       detachers.delete(attached.detach);
-    }, cid);
+      logger?.info?.(
+        `xfyun-voice: conn.close cid=${closed.cid} page=${closed.page ?? "-"} total=${connections.size}`,
+      );
+    }, cid, page);
     connections.add(attached.state);
     detachers.add(attached.detach);
-    logger?.info?.(`xfyun-voice: conn.open cid=${cid} total=${connections.size}`);
+    // Observation only: a second connection from the same document is the bug
+    // this log exists to catch, but kicking it automatically needs its own
+    // decision (which one wins the microphone), so it is left alone for now.
+    if (page !== undefined) {
+      for (const state of connections) {
+        if (state !== attached.state && state.page === page) {
+          logger?.info?.(`xfyun-voice: conn.dup page=${page} old=${state.cid} new=${cid}`);
+        }
+      }
+    }
+    logger?.info?.(`xfyun-voice: conn.open cid=${cid} page=${page ?? "-"} total=${connections.size}`);
   };
 
   /**
@@ -1027,6 +1323,18 @@ export function createGateway(options = {}) {
       parts.push(`${state.cid}(speak=${state.speak ? 1 : 0} mic=${state.mic ? 1 : 0} focus=${focus} seen=${seen})`);
     }
     return parts.join(" ");
+  }
+
+  /**
+   * Distinct page ids among the live connections, for the skip lines: it says
+   * whether the reply reached a page at all, and whether two connections came
+   * from the same one.
+   * @returns `ab12cd34,ef56gh78`, or `(none)`.
+   */
+  function describePages() {
+    const pages = new Set();
+    for (const state of connections) if (state.page !== undefined) pages.add(state.page);
+    return pages.size === 0 ? "(none)" : [...pages].join(",");
   }
 
   /**
@@ -1099,7 +1407,7 @@ export function createGateway(options = {}) {
     const candidate = pickFallback(sessionId);
     if (candidate === undefined) {
       logger?.info?.(
-        `xfyun-voice: speak.skipped session=${sessionId} reason=${reason} conns=${describeConnections(sessionId)}`,
+        `xfyun-voice: speak.skipped session=${sessionId} reason=${reason} pages=${describePages()} conns=${describeConnections(sessionId)}`,
       );
       return delivered;
     }
@@ -1115,7 +1423,7 @@ export function createGateway(options = {}) {
         (candidate.focus !== undefined && candidate.focus !== sessionId)
       ) {
         logger?.info?.(
-          `xfyun-voice: speak.skipped session=${sessionId} reason=${reason} fallback=stale conns=${describeConnections(sessionId)}`,
+          `xfyun-voice: speak.skipped session=${sessionId} reason=${reason} fallback=stale pages=${describePages()} conns=${describeConnections(sessionId)}`,
         );
         return;
       }

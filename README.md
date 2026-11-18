@@ -1,8 +1,8 @@
 # dsh-xfyun-voice
 
-DSH（DeepSeek Harness）的訊飛語音插件：**耳朵**（iat 語音轉文字）、**嘴巴**（tts 朗讀回覆）、以及**全雙工插話**（朗讀中偵測到你開口，立刻停止朗讀、取消該回合，改聽你說）。
+DSH（DeepSeek Harness）的訊飛語音插件：**耳朵**（iat 語音轉文字）、**嘴巴**（tts 朗讀回覆，v2 與超擬人 UTS 雙引擎）、以及**全雙工插話**（朗讀中偵測到你開口，立刻停止朗讀、取消該回合，改聽你說）。
 
-版本 `0.3.0` ・ Node.js `>= 20` ・ 授權 `UNLICENSED`（尚未決定授權條款）
+版本 `0.4.2` ・ Node.js `>= 20` ・ 授權 `UNLICENSED`（尚未決定授權條款）
 
 ## 架構
 
@@ -17,11 +17,12 @@ DSH（DeepSeek Harness）的訊飛語音插件：**耳朵**（iat 語音轉文�
 DSH host 插件（lib/index.js）
   · URL 簽名（apiSecret 只留在 host，不進瀏覽器、不進日誌）
   · iat 串流代理：音訊上行、辨識結果下行
-  · tts 串流代理：文字下行、音訊上行
+  · tts 代理：文字下行、音訊上行（UTS 與 v2 雙引擎）
   · 監聽 session 事件：turn/end 後自動朗讀該回合回覆
         │
         ├── wss ──► iat-api.xfyun.cn/v2/iat
-        └── wss ──► tts-api.xfyun.cn/v2/tts
+        ├── wss ──► tts-api.xfyun.cn/v2/tts              （v2 音色）
+        └── wss ──► cbm01.cn-huabei-1.xf-yun.com/v1/...  （UTS x6 音色）
 ```
 
 所有流量都走 DSH 自己的 web server：瀏覽器只連 `/xfyun-voice/ws`，訊飛的簽名與上游連線都在 host 完成。
@@ -37,9 +38,11 @@ DSH host 插件（lib/index.js）
 | host → client | `ready` / `partial` / `final` / `error` / `cancelled` | iat 串流狀態 |
 | host → client | `speak-start` / `speak-end` / `speak-error` / `speak-settings-ack` / `pong` | tts 串流狀態 |
 
+`speak-start` 額外帶 `engine`（`"uts"` / `"v2"`）與 `sampleRate`（目前固定 `16000`）；瀏覽器用 `sampleRate` 建立播放用的 `AudioBuffer`，舊版 host 沒帶時一律當 16000。
+
 ## 安裝
 
-前置：可用的 DSH web profile、Node.js >= 20、訊飛帳號已開通「語音聽寫」與「語音合成」。
+前置：可用的 DSH web profile、Node.js >= 20、訊飛帳號已開通「語音聽寫」、「語音合成」與「超擬人語音合成」（UTS）。
 
 1. 取得本倉庫（`git clone` 或下載解壓）。
 
@@ -92,25 +95,120 @@ APIKey your-api-key
 
 ## 音色
 
-白名單（host 與 client 各有一份，必須一致）只放實測真的會發聲的 5 個：
+白名單（host 與 client 各有一份，必須一致、順序也一致）共 66 個：前 61 個是控制台已開通的 UTS 音色（含方言），最後 5 個是 0.3 沿用的 v2 音色。
 
-| vcn | 名稱 | 類型 |
-| --- | --- | --- |
-| `aisjiuxu` | 許久 | 男聲（預設） |
-| `xiaoyan` | 曉月 | 女聲（訊飛服務端預設女聲） |
-| `aisxping` | 小萍 | 女聲・親和 |
-| `aisjinger` | 小婧 | 女聲・甜美 |
-| `aisbabyxu` | 許小寶 | 童聲 |
+| 名稱 | vcn | 性別 | 語系 |
+| --- | --- | --- | --- |
+| 聆小璇 | `x6_lingxiaoxuan_pro` | 女聲 | 普通話 |
+| 聆飛逸 | `x6_lingfeiyi_pro` | 男聲 | 普通話 |
+| 子津 | `x4_zijin_oral` | 男聲 | 天津話 |
+| 子陽 | `x4_ziyang_oral` | 男聲 | 東北話 |
+| 聆小糖 | `x5_lingxiaotang_flow` | 女聲 | 普通話 |
+| 聆玉昭 | `x5_lingyuzhao_flow` | 女聲 | 普通話 |
+| 播客男聲 | `x6_bokenansheng_pro` | 男聲 | 普通話 |
+| 催收女聲 | `x6_cuishounvsheng_pro` | 女聲 | 普通話 |
+| 大氣宣傳片男聲 | `x6_daqixuanchuanpiannansheng_mini` | 男聲 | 普通話 |
+| 動漫少女 | `x6_dongmanshaonv_pro` | 女聲 | 普通話 |
+| 少女可莉 | `x6_dudulibao_pro` | 女聲 | 普通話 |
+| 聆飛哲 | `x6_feizheChat_pro` | 男聲 | 普通話 |
+| 幹練女性 | `x6_ganliannvxing_pro` | 女聲 | 普通話 |
+| 高冷男神 | `x6_gaolengnanshen_pro` | 男聲 | 普通話 |
+| 古風旁白 | `x6_gufengpangbai_pro` | 男聲 | 普通話 |
+| 古風俠女 | `x6_gufengxianv_mini` | 女聲 | 普通話 |
+| 滑稽大媽 | `x6_huajidama_pro` | 女聲 | 普通話 |
+| 海綿寶寶 | `x6_huanlemianbao_pro` | 男聲 | 普通話 |
+| 回訪女聲 | `x6_huifangnv_pro` | 女聲 | 普通話 |
+| 活潑少年 | `x6_huoposhaonian_pro` | 男聲 | 普通話 |
+| 景區導覽女聲 | `x6_jingqudaolannvsheng_mini` | 女聲 | 普通話 |
+| 恐怖女聲 | `x6_kongbunvsheng_mini` | 女聲 | 普通話 |
+| 聆伯松 | `x6_lingbosong_pro` | 男聲 | 普通話 |
+| 聆飛博 | `x6_lingfeibo_pro` | 男聲 | 普通話 |
+| 聆飛瀚 | `x6_lingfeihan_pro` | 男聲 | 普通話 |
+| 聆飛皓 | `x6_lingfeihao_pro` | 男聲 | 普通話 |
+| 聆小璃 | `x6_lingxiaoli_pro` | 女聲 | 普通話 |
+| 聆小珊 | `x6_lingxiaoshan_pro` | 女聲 | 普通話 |
+| 聆小雪 | `x6_lingxiaoxue_pro` | 女聲 | 普通話 |
+| 聆小穎 | `x6_lingxiaoying_pro` | 女聲 | 普通話 |
+| 聆小玥 | `x6_lingxiaoyue_pro` | 女聲 | 普通話 |
+| 聆小芸 | `x6_lingxiaoyun_pro` | 女聲 | 普通話 |
+| 聆小瑱 | `x6_lingxiaozhen_pro` | 女聲 | 普通話 |
+| 聆佑佑-童年女聲 | `x6_lingyouyou_pro` | 女聲 | 普通話 |
+| 聆園兒 | `x6_lingyuaner_pro` | 女聲 | 普通話 |
+| 聆玉菲 | `x6_lingyufei_pro` | 女聲 | 普通話 |
+| 聆玉言 | `x6_lingyuyan_pro` | 女聲 | 普通話 |
+| 旁白男聲 | `x6_pangbainan1_pro` | 男聲 | 普通話 |
+| 旁白女聲 | `x6_pangbainv1_pro` | 女聲 | 普通話 |
+| 運動陪練女聲 | `x6_ranzhinvdazi_pro` | 女聲 | 普通話 |
+| 儒雅大叔 | `x6_ruyadashu_pro` | 男聲 | 普通話 |
+| 士兵女聲 | `x6_shibingnvsheng_mini` | 女聲 | 普通話 |
+| 奶凶辛巴 | `x6_shiwangxiaoxin_pro` | 童年男聲 | 普通話 |
+| 台灣腔溫柔男聲 | `x6_taiqiangnuannan_pro` | 男聲 | 台灣 |
+| 貼心男友 | `x6_tiexinnanyou_mini` | 男聲 | 普通話 |
+| 外國大叔 | `x6_waiguodashu_pro` | 男聲 | 普通話 |
+| 溫暖磁性男聲 | `x6_wennuancixingnansheng_mini` | 男聲 | 普通話 |
+| 溫柔男聲 | `x6_wenrounansheng_mini` | 男聲 | 普通話 |
+| 嫵媚姐姐 | `x6_wumeinv_pro` | 女聲 | 普通話 |
+| 午夜電台 | `x6_wuyediantai_mini` | 女聲 | 普通話 |
+| 商務殷語 | `x6_xiangruiyingyu_pro` | 男聲 | 普通話 |
+| 小奶狗弟弟 | `x6_xiaonaigoudidi_mini` | 男聲 | 普通話 |
+| 聆小琪 | `x6_xiaoqiChat_pro` | 女聲 | 普通話 |
+| 營銷女聲 | `x6_yingxiaonv_pro` | 女聲 | 普通話 |
+| 士兵男聲 | `x6_youxinanshibing_pro` | 男聲 | 普通話 |
+| 娛樂新聞女聲 | `x6_yulexinwennvsheng_mini` | 女聲 | 普通話 |
+| 展廳接待男聲 | `x6_zhantingnanjiedai_pro` | 男聲 | 普通話 |
+| 展廳接待女聲 | `x6_zhantingnvjiedai_pro` | 女聲 | 普通話 |
+| 大會主持男聲 | `x6_zhuanyenanzhuchi_pro` | 男聲 | 普通話 |
+| 大會主持女聲 | `x6_zhuanyenvzhuchi_pro` | 女聲 | 普通話 |
+| 李白模仿 | `x6_zuixianlibai_pro` | 男聲 | 普通話 |
+| 許久 | `aisjiuxu` | 男聲 | 普通話（v2） |
+| 曉月 | `xiaoyan` | 女聲 | 普通話（v2） |
+| 小萍 | `aisxping` | 女聲 | 普通話（v2） |
+| 小婧 | `aisjinger` | 女聲 | 普通話（v2） |
+| 許小寶 | `aisbabyxu` | 童聲 | 普通話（v2） |
 
-預設音色 `aisjiuxu`、預設語速 `65`（滑桿 0–100）、音量 `60`、音高 `50`。音色與語速只能在對話模式（耳朵）開啟時調整，存在瀏覽器端，重新載入後沿用。
+預設音色 `x6_wennuancixingnansheng_mini`（UTS）、預設語速 `85`（滑桿 0–100，v2 與 UTS 共用同一個值，兩邊都是 0–100、50 為預設）、音量 `60`、音高 `50`。音色與語速只能在對話模式（耳朵）開啟時調整，存在瀏覽器端，重新載入後沿用。
 
-**重要事實（實測）：**
+下拉標籤是「名稱（性別）」；非普通話的台灣、天津話、東北話會帶上語系（例如 `台灣腔溫柔男聲（男聲・台灣）`、`子津・天津話（男聲）`）；預設音色另加「（預設音色）」後綴。表末 5 行是 0.3 沿用的舊 v2 音色，仍在清單末尾。
+
+**引擎路由**：vcn 符合 UTS 家族前綴（`x6_`、`x5_`、`x4_`）就走 UTS，其餘走 v2。host 與 client 各有一份 `speakEngineFor()`，規則相同。注意 `xiaoyan` 雖然以 x 開頭，仍是 v2 音色，所以判斷的是 `x<數字>_` 而不是單純首字母。
+
+**兩邊音色名互不通用**：`x6_*` 在 v2 不存在，`aisjiuxu` / `xiaoyan` 在 UTS 也不存在（UTS 會回 `code=10163 … must be one of [...]`）。跨引擎時一定要換成該引擎的音色名，這也是 UTS 失敗回退時會把 vcn 換成 `aisjiuxu` 的原因。
+
+**一次性遷移**：0.3 的預設音色是 `aisjiuxu`。升級後第一次載入若讀到 `aisjiuxu`，視為「從未選過音色」搬到新的預設值，並寫入 `dsh-xfyun-voice:tts-voice:migrated:v2` 當標記；之後再手動選 `aisjiuxu` 就會保留。真正被選過的舊值（`xiaoyan` / `aisxping` / `aisjinger` / `aisbabyxu`）不受影響，未知值仍回落預設。
+
+**重要事實（實測，v2）：**
 
 - 有些 vcn 名稱伺服器會**靜默忽略**，一律回同一個預設女聲（PCM md5 相同），所以不列入白名單：
   `x4_lingyuzhao`、`x5_lingxiaoyue_flow`、`x5_lingyuzhao`、`ailingshui`、`x4_lingyushu`、`x5_lingyuqing`。
   選了它們只會被當成「換了名字的預設女聲」，標籤與實際聽到的聲音不一致。
 - 以下 vcn 直接回 `code=11200 licc failed`，無法使用：
   `x4_guanyijie`、`x4_lingfeizhe`、`x4_lingxiaoxuan_oral`、`x4_lingfeiyi_oral`、`x4_yeting`。
+- 上面這些是 0.3 時期以 v2 實測的結果；0.4 起 UTS 只收控制台已開通的音色（上表前 61 個），其餘一律不列入白名單。
+
+## 超擬人語音合成（UTS）
+
+UTS 是獨立服務，協定與 v2 完全不同，帳號開通後才能用。
+
+- **位址**：`wss://cbm01.cn-huabei-1.xf-yun.com/v1/private/mcd9m97e6`
+- **鑑權**：與 v2 相同的 hmac-sha256 簽名（`host` / `date` / `GET <path> HTTP/1.1`），query 帶 `authorization`、`date`、`host`；也支援用 `x-api-key` 傳 APIPassword，本插件走簽名。
+- **請求體**：一次送完整段（純合成，不需流式分片）。`header.status=2`、`parameter.tts` 放 vcn / speed / volume / pitch 與 `audio` 格式（`encoding=raw`、`sample_rate=16000`、單聲道、16 bit、`frame_size=0`），`payload.text.status=2`。
+- **`payload.text.text` 必須是 base64**（UTF-8 先轉 base64），送純文字會回 `10163 … must be encode to base64 string`。
+- **回包**：`header.code`（0 = 成功，其餘看 `header.message`）、`payload.audio.audio`（base64 的 raw PCM）、`payload.audio.status`（2 = 結束）。
+- **取樣率**：請求 16000，瀏覽器播放端維持不變（16 kHz / 16 bit / 單聲道）。24000 雖然也能用，但首幀更慢（見下表），因此不採用。
+
+**實測**（同一句「你好，這是一段測試語音，用來比較超擬人合成的音色和速度。」）：
+
+| 引擎 | 首幀 | 完成 | 大小 |
+| --- | --- | --- | --- |
+| UTS @16000 | 767 ms | 43 幀 | 146624 bytes |
+| UTS @24000 | 1633 ms | — | 219936 bytes |
+| v2 | 354 ms | 480 ms | — |
+
+UTS 首幀比 v2 慢約 0.4 秒，音質明顯更好。`selftest-speak.mjs` 直連量到的首幀約 0.7–4 秒（視網路與服務負載，長句更慢），UTS 音色清單見上一節。
+
+**失敗回退**：UTS 握手失敗或 `header.code !== 0` 時記 `speak.uts-fail code=… msg=…`，改用 v2、vcn 換成 `aisjiuxu` 重試一次（成功記 `speak.uts-fallback`）；再失敗記 `speak.fail` 並只跳過該塊，同一則回覆後續的塊照常朗讀，不會整段靜音。
+
+**計費**：UTS 依字符計費（實際單價與額度看帳號方案）。手動朗讀、自動朗讀、selftest 的每次請求都會計入；朗讀上限仍是 `MAX_SPEAK_CHARS=2000` 字，依句子切成每塊不超過 4000 bytes 的請求，UTS 每塊一個請求。
 
 ## 行為
 
@@ -144,6 +242,7 @@ APIKey your-api-key
 | `dsh-xfyun-voice:tts` | 朗讀開關（`1` / `0`） |
 | `dsh-xfyun-voice:threshold:v3` | 收音門檻（dBFS 整數） |
 | `dsh-xfyun-voice:tts-voice:v1` | 音色 vcn |
+| `dsh-xfyun-voice:tts-voice:migrated:v2` | 舊預設音色是否已遷移（`1`）；用來分辨「沒選過」與「之後刻意選了 `aisjiuxu`」 |
 | `dsh-xfyun-voice:tts-speed:v1` | 語速（0–100） |
 
 ## 診斷
@@ -153,25 +252,34 @@ host 端的日誌全部帶 `xfyun-voice:` 前綴，寫到 stderr（也就是服�
 瀏覽器端沒有 console 可看時，client 會把診斷字串用 `client-log` 訊息送回 host，host 記成：
 
 ```
-xfyun-voice: client.log cid=c3 play.begin blocks=1 audio=running
+xfyun-voice: client.log cid=c3 page=ab12cd34 play.begin blocks=1 audio=running
 ```
 
-`cid` 是連線編號（`c1`、`c2`…），用來分辨是哪個分頁。client 端有節流：同 10 秒最多 40 行、相同內容 400 ms 內去重、單行上限 300 字。
+`cid` 是連線編號（`c1`、`c2`…），用來分辨是哪個分頁。`page` 是每個 document 一組的隨機 id（例如 `ab12cd34`），同一個頁面裡所有連線都帶同一個值；`cid` 不同但 `page` 相同，就代表同一個頁面開了兩條連線，而不是你開了兩個分頁。client 端有節流：同 10 秒最多 40 行、相同內容 400 ms 內去重、單行上限 300 字。
 
 日誌前綴怎麼讀：
 
 | 前綴 | 意思 |
 | --- | --- |
-| `play.begin` / `play.progress` / `play.drain` | 播放開始、每 100 塊的進度、正常播完 |
+| `play.begin` / `play.progress` / `play.drain` | 播放開始、每 100 塊的進度、正常播完（`drain` 只在佇列真空 0.25 秒後記一次） |
+| `play.pre buffer=…ms waited=…ms` | 首塊之前先累積的預緩衝量與實際等待時間（滿 600ms 就出聲，最多等 400ms） |
+| `play.starve gap=…ms blocks=…` | 排程時播放指標已落後音訊時鐘 20ms 以上，也就是聽得到的空檔（最多每 500ms 一行） |
 | `play.stall` | 佇列裡有音訊但 0.8 秒內沒有新幀（上游合成斷流或延遲） |
 | `play.stop reason=…` | 播放被主動停止，`reason` 說明是插話、關閉朗讀還是換新回覆 |
+| `play.rate hz=…` | 播放取樣率改變（來自 `speak-start`），目前只在換引擎時出現 |
 | `play.suspended armGesture=1` | AudioContext 被瀏覽器暫停，已掛上第一次點擊/按鍵時恢復 |
 | `vad.barge` | 觸發插話（`db` 實測音量、`thr` 當時門檻） |
 | `vad.echo-guard` | 每次播放最多一行：音量被回音門檻擋住，回覆沒被切斷 |
 | `vad.level` | host 端每 2 秒一行的音量校準（`db` / `playing` / `threshold` / `floor`） |
-| `speak.start` / `speak.end` / `speak.skip` / `speak.fallback` / `speak.cancel` | host 端朗讀生命週期；`skip` 會帶原因（`speak-off`、`focus-mismatch`、`mic-open`、`no-connection`…） |
+| `speak.start` / `speak.end` / `speak.skip` / `speak.fallback` / `speak.cancel` | host 端朗讀生命週期；`speak.start` 帶 `pages`、`engine` 與 `vcn`，`skip` 會帶原因（`speak-off`、`focus-mismatch`、`mic-open`、`no-connection`…）；`speak.skipped` 另帶 `pages=`（當時所有連線的 page）方便判斷派送對象 |
+| `speak.uts-fail` | UTS 合成失敗，準備回退 v2（`code` 是 UTS 的 `header.code`，訊息截到 200 字） |
+| `speak.uts-fallback` | 回退 v2（`aisjiuxu`）成功，該塊仍有聲音 |
+| `speak.fail` | 回退也失敗：只跳過該塊，後續塊照常 |
 | `link.closed` | 瀏覽器端 WebSocket 關閉（`code` / `wasClean`） |
 | `ui.mount` / `ui.unmount` | 工具列掛載/卸載，用來確認面板是否重複重建 |
+| `page=<id>` | host 端 `conn.open` / `conn.close` 與每條 `client.log` 都帶這個前綴；同一個 document 只會有一個值。用來分辨「同一頁重複開連線」與「真的開了兩頁」 |
+| `conn.dup page=… old=cN new=cM` | 新連線與既有連線的 `page` 相同：同一個頁面裡跑了兩份 client（bundle 被載入兩次、HMR、或插件註冊兩次）。**目前只記錄、不自動踢掉舊連線**；若同時看到兩條都在收音，就是這個情境 |
+| `conn.open` / `conn.close` | 連線建立/關閉，帶 `cid`、`page` 與當下連線總數 `total` |
 
 排查「回覆沒聲音」的順序：`turn.end … spoken=N`（有沒有派送）→ `speak.skip reason=…`（為什麼沒派）→ `speak.start` / `speak.end`（host 有沒有合成）→ `play.begin` / `play.stall`（瀏覽器有沒有播）。
 
@@ -182,13 +290,14 @@ xfyun-voice: client.log cid=c3 play.begin blocks=1 audio=running
 三個腳本都從**倉庫根目錄**跑；`ws` 會從 DSH profile 解析（`DSH_PROFILE_DIR`，預設 `~/.dsh/profiles/web`）。
 
 ```bash
-node selftest-client.mjs      # 客戶端骨架：模組註冊、slot、inject、首次 render
-node selftest-speak.mjs       # tts：串流、幀大小、取消、host 主動朗讀、靜音條件
+node selftest-client.mjs      # 客戶端骨架：模組註冊、slot、inject、首次 render、音色清單與遷移、播放節奏（預緩衝/餘量/飢餓）
+node selftest-speak.mjs       # tts：引擎路由、UTS 直連、串流、幀大小、取消、v2 音色、失敗回退、host 主動朗讀、靜音條件
 node selftest.mjs             # iat：真實辨識整條鏈路（沒 /tmp/xfyun-tts.pcm 時先合成音訊）
 ```
 
 - `selftest-client.mjs` 不需要憑證、不需要網路。
-- `selftest-speak.mjs` 與 `selftest.mjs` 需要可用的訊飛憑證（環境變數或 `secrets.json`）。**沒有憑證時印出 `SKIP:` 並以 0 結束**，不會出現一串 FAIL：speak 測試的三個階段（朗讀、取消、自動朗讀）與 iat 測試全部跳過。
+- `selftest-speak.mjs` 與 `selftest.mjs` 需要可用的訊飛憑證（環境變數或 `secrets.json`）。**沒有憑證時印出 `SKIP:` 並以 0 結束**，不會出現一串 FAIL：所有階段都會跳過。
+- `selftest-speak.mjs` 的階段：`[0]` 音色清單斷言（66 = 61 UTS + 5 v2、無重複，不需連線）、`[0a]` 路由斷言（不需連線）、`[0b]` 直接向 UTS 合成兩個 x6 音色並印出首幀/幀數/bytes（驗證 `status=2`）、`[1]` 預設 UTS 音色朗讀（並斷言 `speak-start` 的 `engine` / `sampleRate`）、`[2]` 取消、`[3]` 自動朗讀與靜音條件、`[4]` 被中斷的回合、`[5]` v2 音色仍走舊服務、`[6]` 用不存在的 `x6_no_such_voice` 驗證回退 v2 後仍有音訊。`[0b]` 與 `[6]` 會真的呼叫 UTS，會消耗少量字符額度。
 - `selftest.mjs` 可加參數指定句子：`node selftest.mjs "要合成的句子"`。
 - `selftest.mjs` 對上游延遲有一次性重試：訊飛偶爾超過 host 的 9 秒等待才回最終結果，重試一次用來區分網路抖動與真的斷鏈。
 
@@ -197,7 +306,11 @@ node selftest.mjs             # iat：真實辨識整條鏈路（沒 /tmp/xfyun-
 - **首次出現需要重整頁面**：語音面板掛在 composer 的工具列 slot 上，插件剛載入的那個頁面不一定立刻出現，hard reload 一次即可。
 - **一個分頁一條連線**：同一分頁內 iat 與 tts 共用同一條 WebSocket；開多個分頁就會有多條連線，host 會同時持有（日誌以 `cid` 區分）。朗讀只派給 focus 在該 session 的分頁，其餘分頁會忽略並記 `speak.ignore`。
 - **朗讀以 session focus 派送**：分頁沒把 `speak-focus` 指到該 session 就聽不到；若其他分頁 focus 在別的 session，該則回覆直接丟棄（不會稍後重試）。只有「完全沒有可用連線」時才會在 300 ms 後重試一次，避免頁面重整時漏掉回覆。
-- 音訊格式固定 16 kHz 單聲道；瀏覽器拒絕指定 `sampleRate` 時會用原生取樣率擷取再線性重取樣。
+- 音訊格式固定 16 kHz 單聲道；瀏覽器拒絕指定 `sampleRate` 時會用原生取樣率擷取再線性重取樣。播放端依 `speak-start` 的 `sampleRate` 建立緩衝區，目前 host 一律送 16000。
+- **UTS 首幀較慢且非串流**：整塊合成完才回第一幀，所以開頭等待比 v2 長（實測多 0.4 秒以上，長句更明顯）；回覆中間的分塊仍有短暫停頓。
+- **UTS 合成速度可能慢於實時，仍可能偶發空檔**：實測有 6.6 秒的音訊花了約 10 秒才送完，且分塊到達不均勻。播放端因此先累積 600ms 預緩衝（最多等 400ms）才出聲，排程時再保留 150ms 餘量；緩衝一旦用完仍會有短暫空檔，可用 `play.starve`（client）與 `speak.end … rt=<1`（host，音訊秒數 ÷ 實際秒數）確認。語速調低會讓音訊更長，同樣的合成速度下更吃緩衝，空檔更明顯。
+- **回退會換音色**：UTS 失敗的那一塊改用 v2 `aisjiuxu`，同一則回覆可能出現兩種音色，但不會靜音。
+- **UTS 逾時放寬到 60 秒**：很長的塊（4000 bytes）合成時間也長，逾時後同樣走回退。
 - 單次錄音上限 120 秒，佇列上限 8 MiB，超過就報錯結束該次錄音。
 
 ## 目錄結構

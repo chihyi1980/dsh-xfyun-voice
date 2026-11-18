@@ -4,17 +4,22 @@
  * Mounts the plugin's real upgrade handler on a bare node http server, then
  * drives the speak protocol like the browser does:
  *
- *   1. `{type:"speak", id, text}` -> speak-start, binary PCM frames,
+ *   1. Engine routing (UTS for `x*` voices, v2 otherwise), plus one direct UTS
+ *      request per engine so the protocol itself is verified.
+ *   2. `{type:"speak", id, text}` -> speak-start, binary PCM frames,
  *      speak-end (plus frame-size / duration sanity checks).
- *   2. `{type:"speak", id}` followed by `{type:"speak-cancel", id}` ->
+ *   3. `{type:"speak", id}` followed by `{type:"speak-cancel", id}` ->
  *      playback stops early and still ends cleanly.
- *   3. The host-initiated path (`speak-mode` + `speak-focus` + turn events)
+ *   4. The host-initiated path (`speak-mode` + `speak-focus` + turn events)
  *      used for automatic replies.
+ *   5. A legacy v2 voice still synthesises through the same path.
+ *   6. A UTS voice the service rejects falls back to v2 and still emits audio.
  *
  * Run from the repository root: node selftest-speak.mjs
  */
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
+import { createHmac } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +28,9 @@ import {
   createTurnTracker,
   cleanForSpeech,
   parseCredentials,
+  speakEngineFor,
+  SPEAK_VOICES,
+  Utterance,
 } from "./dsh-xfyun-voice/lib/index.js";
 
 /**
@@ -63,6 +71,9 @@ function findCredentials() {
 
 const TEXT = process.argv[2] ?? "你好，這是第二階段的朗讀測試，如果你聽得到，代表整條語音合成鏈路正常。";
 const SESSION = "selftest-session";
+/** Short sentence for the direct UTS probes: keeps the 按字符 billed part tiny. */
+const UTS_TEXT = "你好，這是超擬人合成的測試語音。";
+const UTS_ENDPOINT = "wss://cbm01.cn-huabei-1.xf-yun.com/v1/private/mcd9m97e6";
 
 let failures = 0;
 function check(ok, label, detail = "") {
@@ -70,17 +81,44 @@ function check(ok, label, detail = "") {
   if (!ok) failures += 1;
 }
 
+/* ---------------- 0. voice catalogue (no network) ---------------- */
+console.log("[0] 音色清單：61 個 UTS + 5 個 v2，無重複");
+const utsCount = SPEAK_VOICES.filter((vcn) => speakEngineFor(vcn) === "uts").length;
+check(SPEAK_VOICES.length === 66, "host 音色清單 66 個（61 UTS + 5 v2）", String(SPEAK_VOICES.length));
+check(utsCount === 61, "其中 61 個走 UTS", String(utsCount));
+check(SPEAK_VOICES.length - utsCount === 5, "其中 5 個走 v2", String(SPEAK_VOICES.length - utsCount));
+check(new Set(SPEAK_VOICES).size === SPEAK_VOICES.length, "沒有重複 vcn", String(new Set(SPEAK_VOICES).size));
+
 // Without credentials the host answers speak-error and there is nothing to
 // measure, so report the skip instead of a screen of FAILs.
-if (findCredentials() === undefined) {
+const creds = findCredentials();
+if (creds === undefined) {
   console.log(
     "SKIP: 找不到訊飛憑證（DSH_SECRET_XFYUN_CREDENTIALS 或 <DSH_HOME>/bot/secrets.json 的 XFYUN_CREDENTIALS）。",
   );
-  console.log("      [1] 朗讀、[2] 取消朗讀、[3] 自動朗讀 全部跳過；未連線、未送出任何請求。");
+  console.log("      [0] 音色清單、[0a] 路由、[0b] UTS 直連、[1] 朗讀、[2] 取消朗讀、[3] 自動朗讀、[5] v2、[6] 回退 全部跳過；未連線、未送出任何請求。");
   process.exit(0);
 }
 
-const gateway = createGateway({ logger: { info() {}, warn: console.warn, error: console.error } });
+/* ---------------- 0a. engine routing ---------------- */
+console.log("\n[0a] 引擎路由：x6_/x5_/x4_ 走 UTS，其餘（含 xiaoyan）走 v2");
+check(speakEngineFor("x6_wennuancixingnansheng_mini") === "uts", "x6 音色走 UTS");
+check(speakEngineFor("x5_lingxiaoyue_flow") === "uts", "x5 音色走 UTS");
+check(speakEngineFor("aisjiuxu") === "v2", "aisjiuxu 走 v2");
+check(speakEngineFor("xiaoyan") === "v2", "xiaoyan（v2 舊音色）走 v2");
+check(speakEngineFor(undefined) === "v2", "未指定音色走 v2");
+
+/** Every journal line the gateway writes, so page ids and dup reports can be checked. */
+const gatewayLines = [];
+const gateway = createGateway({
+  logger: {
+    info(line) {
+      gatewayLines.push(line);
+    },
+    warn: console.warn,
+    error: console.error,
+  },
+});
 const server = createServer((req, res) => {
   res.writeHead(404);
   res.end();
@@ -90,12 +128,152 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address();
 console.log(`host up: ws://127.0.0.1:${port}/xfyun-voice/ws`);
 
-const socket = new WebSocket(`ws://127.0.0.1:${port}/xfyun-voice/ws`);
+const socket = new WebSocket(`ws://127.0.0.1:${port}/xfyun-voice/ws?page=selftestpage`);
 await new Promise((resolve, reject) => {
   socket.once("open", resolve);
   socket.once("error", reject);
 });
 console.log("browser-side ws: open");
+
+/* ---------------- 0c. page id and duplicate detection ---------------- */
+const firstState = [...gateway.connections][0];
+check(firstState?.page === "selftestpage", "upgrade 解析 page 查詢參數", String(firstState?.page));
+check(
+  gatewayLines.some((line) => line.includes("conn.open") && line.includes("page=selftestpage")),
+  "conn.open 帶 page=…",
+);
+
+// A second connection with the same page is the symptom this log exists for:
+// it must be reported, and the old connection must stay (observation only).
+const duplicate = new WebSocket(`ws://127.0.0.1:${port}/xfyun-voice/ws?page=selftestpage`);
+await new Promise((resolve, reject) => {
+  duplicate.once("open", resolve);
+  duplicate.once("error", reject);
+});
+await new Promise((resolve) => setTimeout(resolve, 100));
+check(gateway.connections.size === 2, "同 page 的第二條連線被接受（只觀測）", String(gateway.connections.size));
+check(
+  gatewayLines.some((line) => line.includes("conn.dup") && line.includes("page=selftestpage")),
+  "page 相同時記 conn.dup page=…",
+  gatewayLines.find((line) => line.includes("conn.dup")),
+);
+duplicate.close();
+await new Promise((resolve) => setTimeout(resolve, 150));
+check(gateway.connections.size === 1, "舊連線沒有被自動踢掉", String(gateway.connections.size));
+check(
+  gatewayLines.some((line) => line.includes("conn.close") && line.includes("page=selftestpage")),
+  "conn.close 帶 page=…",
+  gatewayLines.find((line) => line.includes("conn.close")),
+);
+
+/** Signed wss URL for the UTS endpoint, same recipe the host uses. */
+function utsUrl() {
+  const url = new URL(UTS_ENDPOINT);
+  const date = new Date().toUTCString();
+  const origin = `host: ${url.host}\ndate: ${date}\nGET ${url.pathname} HTTP/1.1`;
+  const signature = createHmac("sha256", creds.apiSecret).update(origin).digest("base64");
+  const authorization = Buffer.from(
+    `api_key="${creds.apiKey}", algorithm="hmac-sha256", headers="host date request-line", signature="${signature}"`,
+  ).toString("base64");
+  return `${UTS_ENDPOINT}?${new URLSearchParams({ host: url.host, date, authorization }).toString()}`;
+}
+
+/**
+ * One direct UTS request, measured from send to the status-2 answer.
+ *
+ * Deliberately independent of the host: it checks the protocol itself
+ * (base64 text, `header.code`, `payload.audio.status`, first-frame latency)
+ * so a regression there is distinguishable from a host bug.
+ * @param vcn - UTS voice to synthesise with.
+ * @param text - plain text; encoded to base64 here as the service demands.
+ */
+function probeUts(vcn, text) {
+  return new Promise((resolve, reject) => {
+    const sentAt = Date.now();
+    const socket = new WebSocket(utsUrl());
+    const record = { vcn, frames: 0, bytes: 0, firstMs: 0, totalMs: 0, status: 0, code: 0 };
+    let settled = false;
+    const done = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.close();
+      } catch {}
+      if (error) reject(error);
+      else resolve(record);
+    };
+    const timer = setTimeout(() => done(new Error(`${vcn} 無回包`)), 30_000);
+    timer.unref?.();
+    socket.on("open", () => {
+      socket.send(
+        JSON.stringify({
+          header: { app_id: creds.appid, status: 2 },
+          parameter: {
+            oral: { oral_level: "mid", spark_assist: 0 },
+            tts: {
+              vcn,
+              speed: 85,
+              volume: 60,
+              pitch: 50,
+              bgs: 0,
+              reg: 0,
+              rdn: 0,
+              rhy: 0,
+              audio: { encoding: "raw", sample_rate: 16000, channels: 1, bit_depth: 16, frame_size: 0 },
+            },
+          },
+          payload: {
+            text: {
+              encoding: "utf8",
+              compress: "raw",
+              format: "plain",
+              status: 2,
+              seq: 0,
+              text: Buffer.from(text, "utf8").toString("base64"),
+            },
+          },
+        }),
+      );
+    });
+    socket.on("message", (data) => {
+      let message;
+      try {
+        message = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      record.code = message.header?.code ?? -1;
+      if (record.code !== 0) {
+        done(new Error(`${vcn} code=${record.code} ${message.header?.message ?? ""}`));
+        return;
+      }
+      const audio = message.payload?.audio?.audio;
+      if (typeof audio === "string" && audio !== "") {
+        if (record.firstMs === 0) record.firstMs = Date.now() - sentAt;
+        record.frames += 1;
+        record.bytes += Buffer.from(audio, "base64").length;
+      }
+      record.status = message.payload?.audio?.status ?? record.status;
+      if (record.status === 2) {
+        record.totalMs = Date.now() - sentAt;
+        done();
+      }
+    });
+    socket.on("error", () => done(new Error(`${vcn} socket error`)));
+  });
+}
+
+/* ---------------- 0b. UTS direct ---------------- */
+console.log(`\n[0b] UTS 直連（${UTS_TEXT}）`);
+for (const vcn of ["x6_wennuancixingnansheng_mini", "x6_lingfeihan_pro"]) {
+  const probe = await probeUts(vcn, UTS_TEXT);
+  console.log(
+    `    ${vcn} firstFrame=${probe.firstMs}ms total=${probe.totalMs}ms frames=${probe.frames} bytes=${probe.bytes} status=${probe.status}`,
+  );
+  check(probe.bytes > 0, `${vcn} 有音訊`, `bytes=${probe.bytes}`);
+  check(probe.status === 2, `${vcn} 收到 status=2`, `status=${probe.status}`);
+}
 
 /**
  * Collect one spoken reply.
@@ -104,7 +282,17 @@ console.log("browser-side ws: open");
  */
 function spoken(id, during) {
   return new Promise((resolve, reject) => {
-    const record = { frames: [], sizes: [], started: false, startAt: 0, endAt: 0, bytes: 0, errors: [] };
+    const record = {
+      frames: [],
+      sizes: [],
+      started: false,
+      startAt: 0,
+      endAt: 0,
+      bytes: 0,
+      errors: [],
+      engine: undefined,
+      sampleRate: undefined,
+    };
     const timer = setTimeout(() => finish(new Error(`no speak-end for ${id}`)), 45_000);
     timer.unref?.();
     let settled = false;
@@ -134,6 +322,8 @@ function spoken(id, during) {
       if (message.type === "speak-start") {
         record.started = true;
         record.startAt = Date.now();
+        record.engine = message.engine;
+        record.sampleRate = message.sampleRate;
       } else if (message.type === "speak-end") {
         record.endAt = Date.now();
         finish();
@@ -198,6 +388,8 @@ check(one.bytes > 16000, "音訊長度合理（> 0.5 秒）", `bytes=${one.bytes
 const oversize = one.frames.filter((size) => size > 3200);
 check(oversize.length === 0, "每幀 <= 3200 bytes", oversize.length === 0 ? `max=${Math.max(...one.frames)}` : `${oversize.length} 幀過大`);
 check(one.endAt - one.startAt > 0, "speak-end 在最後一幀之後", `${one.endAt - one.startAt}ms`);
+check(one.engine === "uts", "預設音色的 speak-start 標明 engine=uts", String(one.engine));
+check(one.sampleRate === 16000, "speak-start 帶 sampleRate=16000", String(one.sampleRate));
 
 /* ---------------- 2. cancel ---------------- */
 console.log("\n[2] speak-cancel: 播到一半要求中止");
@@ -260,6 +452,72 @@ tracker2.accept({ id: SESSION }, { type: "turn/start", data: { turn: 8 } });
 tracker2.accept({ id: SESSION }, { type: "assistant/message", data: { turn: 8, message: { content: [{ type: "text", text: "半句話" }] } } });
 const aborted = tracker2.accept({ id: SESSION }, { type: "turn/end", data: { turn: 8, reason: { kind: "aborted", reason: { kind: "user" } } } });
 check(aborted === undefined, "被取消的回合不朗讀", String(aborted));
+
+/* ---------------- 5. legacy v2 voice ---------------- */
+console.log("\n[5] v2 音色：aisjiuxu 仍走 tts-api");
+socket.send(JSON.stringify({ type: "speak-settings", vcn: "aisjiuxu", speed: 85 }));
+await new Promise((resolve) => setTimeout(resolve, 120));
+const started5 = Date.now();
+socket.send(JSON.stringify({ type: "speak", id: "speak-5", text: TEXT }));
+const five = await spoken("speak-5");
+console.log(
+  `    engine=${five.engine} sampleRate=${five.sampleRate} frames=${five.frames.length} bytes=${five.bytes} wall=${Date.now() - started5}ms`,
+);
+check(five.engine === "v2", "v2 音色的 speak-start 標明 engine=v2", String(five.engine));
+check(five.bytes > 16000, "v2 音色照常出音", `bytes=${five.bytes}`);
+
+// Back to the default (UTS) voice for anything after this section.
+socket.send(JSON.stringify({ type: "speak-settings", vcn: "x6_wennuancixingnansheng_mini", speed: 85 }));
+await new Promise((resolve) => setTimeout(resolve, 120));
+
+/* ---------------- 6. UTS failure falls back to v2 ---------------- */
+// The voice whitelist refuses names that do not exist, so the fallback is
+// driven through Utterance directly with the settings the browser could never
+// send. This is exactly the host path after a UTS rejection.
+console.log("\n[6] UTS 失敗回退 v2（x6_no_such_voice）");
+const lines = [];
+const fallbackRecord = { frames: [], bytes: 0, sent: [] };
+const local = {
+  send(text) {
+    fallbackRecord.sent.push(JSON.parse(text));
+  },
+  sendBinary(buffer) {
+    fallbackRecord.frames.push(buffer.length);
+    fallbackRecord.bytes += buffer.length;
+  },
+};
+const captureLog = {
+  info: (text) => lines.push(String(text)),
+  warn: (text) => lines.push(String(text)),
+  error: (text) => lines.push(String(text)),
+};
+const fallback = new Utterance(
+  local,
+  captureLog,
+  "speak-6",
+  UTS_TEXT,
+  () => {},
+  { vcn: "x6_no_such_voice", speed: 85, volume: 60, pitch: 50 },
+);
+await new Promise((resolve) => {
+  const timer = setTimeout(resolve, 60_000);
+  timer.unref?.();
+  fallback.onDone = () => {
+    clearTimeout(timer);
+    resolve();
+  };
+  fallback.start();
+});
+const utsFail = lines.filter((line) => line.includes("speak.uts-fail"));
+console.log(`    frames=${fallbackRecord.frames.length} bytes=${fallbackRecord.bytes}`);
+console.log(`    ${utsFail[0] ?? "(no speak.uts-fail)"}`);
+check(utsFail.length > 0, "記錄 speak.uts-fail", utsFail[0] ?? "");
+check(utsFail[0]?.includes("code=") === true, "speak.uts-fail 帶 code", utsFail[0] ?? "");
+check(fallbackRecord.bytes > 0, "回退 v2 後仍有音訊", `bytes=${fallbackRecord.bytes}`);
+check(
+  !fallbackRecord.sent.some((message) => message.type === "speak-error"),
+  "回退成功時不送 speak-error",
+);
 
 /* ---------------- done ---------------- */
 try {

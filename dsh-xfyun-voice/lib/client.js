@@ -27,6 +27,21 @@ window.__ModuleLoader__.load({
 		const FRAME_SAMPLES = 640; // 40 ms at 16 kHz
 		const OPEN_TIMEOUT_MS = 5000;
 		const FINAL_TIMEOUT_MS = 12000;
+		/**
+		 * Playback pacing. UTS delivers audio in bursts that can average slower
+		 * than real time, so the first block waits for a cushion, and every
+		 * block is kept this far in front of the audio clock.
+		 */
+		const PREBUFFER_MS = 600;
+		/** Give up waiting for the full cushion: a short reply must still start. */
+		const PREBUFFER_MAX_WAIT_MS = 400;
+		const LEAD_MS = 150;
+		/** A schedule this far behind the clock is a gap the listener can hear. */
+		const STARVE_MS = 20;
+		/** At most one `play.starve` line per this interval. */
+		const STARVE_REPORT_MS = 500;
+		/** Quiet time after the queue empties before the reply counts as drained. */
+		const DRAIN_SETTLE_MS = 250;
 		/** Audio kept before speech onset so the first syllable is not clipped. */
 		const PREROLL_MS = 400;
 		/** Sustained level above threshold before a take starts. */
@@ -56,22 +71,117 @@ window.__ModuleLoader__.load({
 		const THRESHOLD_KEY = "dsh-xfyun-voice:threshold:v3";
 		const VOICE_KEY = "dsh-xfyun-voice:tts-voice:v1";
 		const SPEED_KEY = "dsh-xfyun-voice:tts-speed:v1";
+		/** One-time marker: the pre-UTS default voice has been carried over. */
+		const VOICE_MIGRATED_KEY = "dsh-xfyun-voice:tts-voice:migrated:v2";
+		/**
+		 * Page-wide slots on `window`.
+		 *
+		 * The bundle can be evaluated twice in one document (two entry points,
+		 * two chunks, or HMR re-running the module), and each copy would
+		 * otherwise own a private core — two sockets, two microphones. The core
+		 * therefore lives on `window`, where every copy of the module sees it.
+		 */
+		const CORE_KEY = "__dshXfyunVoiceCore";
+		/** One random id per document, so the host can tell pages apart. */
+		const PAGE_ID_KEY = "__dshXfyunVoicePageId";
+		/** Marks the pagehide hook as bound, so it is attached only once. */
+		const PAGEHIDE_KEY = "__dshXfyunVoicePagehideBound";
+
+		/**
+		 * Which service synthesises a voice: the UTS family is `x6_` / `x5_` /
+		 * `x4_`; everything else — including the legacy `xiaoyan`, which merely
+		 * starts with an x — goes to v2. The host applies the same rule.
+		 */
+		function speakEngineFor(vcn) {
+			const name = typeof vcn === "string" ? vcn.trim().toLowerCase() : "";
+			return /^x\d+_/.test(name) ? "uts" : "v2";
+		}
 
 		/**
 		 * Must match the host's whitelist; the host drops anything else.
-		 * Only voices this account really synthesises: unknown vcn values make the
-		 * service answer the same default female voice, so they must not be offered.
+		 *
+		 * One dropdown, two services: the first 61 entries are the UTS voices
+		 * this account has opened in the console (the whole list, dialects
+		 * included), the last 5 are the legacy v2 voices kept from 0.3. The
+		 * engine is derived from the vcn prefix, never stored by hand.
+		 *
+		 * Only voices this account really synthesises belong here: unknown vcn
+		 * values make v2 answer the same default female voice.
 		 */
-		const SPEAK_VOICES = ["aisjiuxu", "xiaoyan", "aisxping", "aisjinger", "aisbabyxu"];
-		const VOICE_LABELS = {
-			aisjiuxu: "许久（男聲）",
-			xiaoyan: "曉月（女聲・預設音色）",
-			aisxping: "小萍（女聲・親和）",
-			aisjinger: "小婧（女聲・甜美）",
-			aisbabyxu: "許小寶（童聲）",
-		};
-		const DEFAULT_VCN = "aisjiuxu";
-		const DEFAULT_SPEED = 65;
+		const SPEAK_VOICE_ENTRIES = [
+			{ vcn: "x6_lingxiaoxuan_pro", label: "聆小璇（女聲）" },
+			{ vcn: "x6_lingfeiyi_pro", label: "聆飛逸（男聲）" },
+			{ vcn: "x4_zijin_oral", label: "子津・天津話（男聲）" },
+			{ vcn: "x4_ziyang_oral", label: "子陽・東北話（男聲）" },
+			{ vcn: "x5_lingxiaotang_flow", label: "聆小糖（女聲）" },
+			{ vcn: "x5_lingyuzhao_flow", label: "聆玉昭（女聲）" },
+			{ vcn: "x6_bokenansheng_pro", label: "播客男聲（男聲）" },
+			{ vcn: "x6_cuishounvsheng_pro", label: "催收女聲（女聲）" },
+			{ vcn: "x6_daqixuanchuanpiannansheng_mini", label: "大氣宣傳片男聲（男聲）" },
+			{ vcn: "x6_dongmanshaonv_pro", label: "動漫少女（女聲）" },
+			{ vcn: "x6_dudulibao_pro", label: "少女可莉（女聲）" },
+			{ vcn: "x6_feizheChat_pro", label: "聆飛哲（男聲）" },
+			{ vcn: "x6_ganliannvxing_pro", label: "幹練女性（女聲）" },
+			{ vcn: "x6_gaolengnanshen_pro", label: "高冷男神（男聲）" },
+			{ vcn: "x6_gufengpangbai_pro", label: "古風旁白（男聲）" },
+			{ vcn: "x6_gufengxianv_mini", label: "古風俠女（女聲）" },
+			{ vcn: "x6_huajidama_pro", label: "滑稽大媽（女聲）" },
+			{ vcn: "x6_huanlemianbao_pro", label: "海綿寶寶（男聲）" },
+			{ vcn: "x6_huifangnv_pro", label: "回訪女聲（女聲）" },
+			{ vcn: "x6_huoposhaonian_pro", label: "活潑少年（男聲）" },
+			{ vcn: "x6_jingqudaolannvsheng_mini", label: "景區導覽女聲（女聲）" },
+			{ vcn: "x6_kongbunvsheng_mini", label: "恐怖女聲（女聲）" },
+			{ vcn: "x6_lingbosong_pro", label: "聆伯松（男聲）" },
+			{ vcn: "x6_lingfeibo_pro", label: "聆飛博（男聲）" },
+			{ vcn: "x6_lingfeihan_pro", label: "聆飛瀚（男聲）" },
+			{ vcn: "x6_lingfeihao_pro", label: "聆飛皓（男聲）" },
+			{ vcn: "x6_lingxiaoli_pro", label: "聆小璃（女聲）" },
+			{ vcn: "x6_lingxiaoshan_pro", label: "聆小珊（女聲）" },
+			{ vcn: "x6_lingxiaoxue_pro", label: "聆小雪（女聲）" },
+			{ vcn: "x6_lingxiaoying_pro", label: "聆小穎（女聲）" },
+			{ vcn: "x6_lingxiaoyue_pro", label: "聆小玥（女聲）" },
+			{ vcn: "x6_lingxiaoyun_pro", label: "聆小芸（女聲）" },
+			{ vcn: "x6_lingxiaozhen_pro", label: "聆小瑱（女聲）" },
+			{ vcn: "x6_lingyouyou_pro", label: "聆佑佑-童年女聲（女聲）" },
+			{ vcn: "x6_lingyuaner_pro", label: "聆園兒（女聲）" },
+			{ vcn: "x6_lingyufei_pro", label: "聆玉菲（女聲）" },
+			{ vcn: "x6_lingyuyan_pro", label: "聆玉言（女聲）" },
+			{ vcn: "x6_pangbainan1_pro", label: "旁白男聲（男聲）" },
+			{ vcn: "x6_pangbainv1_pro", label: "旁白女聲（女聲）" },
+			{ vcn: "x6_ranzhinvdazi_pro", label: "運動陪練女聲（女聲）" },
+			{ vcn: "x6_ruyadashu_pro", label: "儒雅大叔（男聲）" },
+			{ vcn: "x6_shibingnvsheng_mini", label: "士兵女聲（女聲）" },
+			{ vcn: "x6_shiwangxiaoxin_pro", label: "奶凶辛巴（童年男聲）" },
+			{ vcn: "x6_taiqiangnuannan_pro", label: "台灣腔溫柔男聲（男聲・台灣）" },
+			{ vcn: "x6_tiexinnanyou_mini", label: "貼心男友（男聲）" },
+			{ vcn: "x6_waiguodashu_pro", label: "外國大叔（男聲）" },
+			{ vcn: "x6_wennuancixingnansheng_mini", label: "溫暖磁性男聲（男聲）（預設音色）" },
+			{ vcn: "x6_wenrounansheng_mini", label: "溫柔男聲（男聲）" },
+			{ vcn: "x6_wumeinv_pro", label: "嫵媚姐姐（女聲）" },
+			{ vcn: "x6_wuyediantai_mini", label: "午夜電台（女聲）" },
+			{ vcn: "x6_xiangruiyingyu_pro", label: "商務殷語（男聲）" },
+			{ vcn: "x6_xiaonaigoudidi_mini", label: "小奶狗弟弟（男聲）" },
+			{ vcn: "x6_xiaoqiChat_pro", label: "聆小琪（女聲）" },
+			{ vcn: "x6_yingxiaonv_pro", label: "營銷女聲（女聲）" },
+			{ vcn: "x6_youxinanshibing_pro", label: "士兵男聲（男聲）" },
+			{ vcn: "x6_yulexinwennvsheng_mini", label: "娛樂新聞女聲（女聲）" },
+			{ vcn: "x6_zhantingnanjiedai_pro", label: "展廳接待男聲（男聲）" },
+			{ vcn: "x6_zhantingnvjiedai_pro", label: "展廳接待女聲（女聲）" },
+			{ vcn: "x6_zhuanyenanzhuchi_pro", label: "大會主持男聲（男聲）" },
+			{ vcn: "x6_zhuanyenvzhuchi_pro", label: "大會主持女聲（女聲）" },
+			{ vcn: "x6_zuixianlibai_pro", label: "李白模仿（男聲）" },
+			// Legacy v2 voices: still last so an old stored choice keeps its row.
+			{ vcn: "aisjiuxu", label: "許久（男聲）" },
+			{ vcn: "xiaoyan", label: "曉月（女聲）" },
+			{ vcn: "aisxping", label: "小萍（女聲・親和）" },
+			{ vcn: "aisjinger", label: "小婧（女聲・甜美）" },
+			{ vcn: "aisbabyxu", label: "許小寶（童聲）" },
+		].map((entry) => ({ ...entry, engine: speakEngineFor(entry.vcn) }));
+		const SPEAK_VOICES = SPEAK_VOICE_ENTRIES.map((item) => item.vcn);
+		const DEFAULT_VCN = "x6_wennuancixingnansheng_mini";
+		/** The 0.3 default: kept here only to recognise "never chose a voice". */
+		const LEGACY_DEFAULT_VCN = "aisjiuxu";
+		const DEFAULT_SPEED = 85;
 		const SPEED_MIN = 0;
 		const SPEED_MAX = 100;
 
@@ -139,16 +249,29 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * A stored voice may predate the current whitelist (e.g. the retired
-		 * `x4_lingyuzhao`, which the service silently played as the default female
-		 * voice). Such a value is discarded — overwritten with the default, not
-		 * merely ignored — so the dropdown and the audible voice always agree.
+		 * Resolve the stored voice.
+		 *
+		 * 0.3 defaulted to `aisjiuxu`, so a stored value of it almost always
+		 * means "never chose one": carry those users to the new default once,
+		 * guarded by a marker key so a later deliberate choice of `aisjiuxu`
+		 * sticks. The other v2 voices were real choices and stay; unknown or
+		 * retired values fall back to the default (overwritten, not merely
+		 * ignored, so the dropdown and the audible voice always agree).
 		 */
 		function readVoice() {
 			const stored = readString(VOICE_KEY, DEFAULT_VCN);
-			if (SPEAK_VOICES.includes(stored)) return stored;
-			writeString(VOICE_KEY, DEFAULT_VCN);
-			return DEFAULT_VCN;
+			const migrated = readString(VOICE_MIGRATED_KEY, "") !== "";
+			if (migrated) {
+				if (SPEAK_VOICES.includes(stored)) return stored;
+				writeString(VOICE_KEY, DEFAULT_VCN);
+				return DEFAULT_VCN;
+			}
+			writeString(VOICE_MIGRATED_KEY, "1");
+			if (stored === LEGACY_DEFAULT_VCN || !SPEAK_VOICES.includes(stored)) {
+				writeString(VOICE_KEY, DEFAULT_VCN);
+				return DEFAULT_VCN;
+			}
+			return stored;
 		}
 
 		/** Speed is an integer 0-100; anything else becomes the default. */
@@ -187,10 +310,45 @@ window.__ModuleLoader__.load({
 			return assetBase;
 		}
 
+		/**
+		 * One random id per document, shared by every copy of this module.
+		 *
+		 * The host groups connections by this value, so two module instances
+		 * inside one page look like what they are: a duplicate, not two pages.
+		 */
+		let pageIdCache;
+		function pageId() {
+			if (pageIdCache !== undefined) return pageIdCache;
+			if (typeof window !== "undefined") {
+				const existing = window[PAGE_ID_KEY];
+				if (typeof existing === "string" && existing !== "") {
+					pageIdCache = existing;
+					return pageIdCache;
+				}
+			}
+			const id = Math.random().toString(36).slice(2, 10) || "page";
+			pageIdCache = id;
+			try {
+				if (typeof window !== "undefined") {
+					Object.defineProperty(window, PAGE_ID_KEY, {
+						value: id,
+						configurable: true,
+						writable: true,
+						enumerable: false,
+					});
+				}
+			} catch {
+				/* a frozen window: the module-local id still works */
+			}
+			return id;
+		}
+
 		/** Same base resolution DSH's own connection layer uses (`document.baseURI`). */
 		function endpointUrl() {
 			const url = new URL("xfyun-voice/ws", appBase());
 			url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+			// Preserve any query the base resolution produced; only add ours.
+			url.searchParams.set("page", pageId());
 			return url.href;
 		}
 
@@ -282,9 +440,11 @@ window.__ModuleLoader__.load({
 		 * PCM playback queue over one AudioContext.
 		 *
 		 * Each arriving frame becomes its own AudioBuffer scheduled right after
-		 * the previous one, so audio starts on the first frame instead of waiting
-		 * for the whole reply. `stop()` is the barge-in path: it kills every
-		 * scheduled source and drops the queue.
+		 * the previous one. Playback does not start on the very first frame: a
+		 * cushion of `PREBUFFER_MS` is collected first (bounded by
+		 * `PREBUFFER_MAX_WAIT_MS`), because UTS can hand audio over slower than
+		 * real time and an empty queue is an audible gap. `stop()` is the
+		 * barge-in path: it kills every scheduled source and drops the queue.
 		 */
 		function createSpeaker(diag = () => {}) {
 			let ctx;
@@ -293,6 +453,25 @@ window.__ModuleLoader__.load({
 			let pending = [];
 			let playing = false;
 			let gestureHooked = false;
+			/**
+			 * Prebuffer state for the current reply: whether the cushion has
+			 * been released, how many bytes it holds, and when it started filling.
+			 */
+			let preBuffered = false;
+			let preBufferBytes = 0;
+			let preBufferAt = 0;
+			let preBufferTimer;
+			/** Wall clock of the last `play.starve` line, for the rate limit. */
+			let starveAt = 0;
+			/** Pending `play.drain` report, and whether this reply already had one. */
+			let drainTimer;
+			let drainReported = false;
+			/**
+			 * Rate of the frames the host is sending, taken from `speak-start`.
+			 * The host currently always sends 16 kHz; reading it keeps playback
+			 * correct if a reply ever arrives at another rate.
+			 */
+			let playbackRate = SAMPLE_RATE;
 			/** Blocks scheduled and their summed duration, for this utterance. */
 			let blocks = 0;
 			let seconds = 0;
@@ -347,16 +526,31 @@ window.__ModuleLoader__.load({
 			const schedule = (block) => {
 				const audio = ensureContext();
 				if (audio === undefined) return;
-				const buffer = audio.createBuffer(1, block.length, SAMPLE_RATE);
+				// Starvation: the cushion ahead of the clock is gone, so the lead
+				// below will insert silence — that gap is what the listener hears
+				// as a stutter. Report it (rate limited); the lead then starts the
+				// block with a fresh cushion instead of at once.
+				if (nextTime !== 0) {
+					const behind = audio.currentTime + LEAD_MS / 1000 - nextTime;
+					if (behind > STARVE_MS / 1000) {
+						const now = Date.now();
+						if (now - starveAt >= STARVE_REPORT_MS) {
+							starveAt = now;
+							diag(`play.starve gap=${Math.round(behind * 1000)}ms blocks=${blocks}`);
+						}
+					}
+				}
+				// Declaring the buffer at the frames' own rate lets the graph
+				// resample instead of playing a 24 kHz reply at 16 kHz speed.
+				const buffer = audio.createBuffer(1, block.length, playbackRate);
 				const channel = buffer.getChannelData(0);
 				for (let i = 0; i < block.length; i++) channel[i] = block[i] / 32768;
 				const source = audio.createBufferSource();
 				source.buffer = buffer;
 				source.connect(audio.destination);
-				// The first block waits a little so a gap between tts requests
-				// inside one reply does not become an audible stutter.
-				const lead = nextTime === 0 ? 0.12 : 0.02;
-				const at = Math.max(audio.currentTime + lead, nextTime);
+				// Always keep LEAD_MS of audio queued ahead of the clock: the next
+				// block may arrive after the current one has already finished.
+				const at = Math.max(nextTime, audio.currentTime + LEAD_MS / 1000);
 				source.start(at);
 				nextTime = at + buffer.duration;
 				blocks += 1;
@@ -374,14 +568,96 @@ window.__ModuleLoader__.load({
 				source.onended = () => {
 					nodes.delete(source);
 					if (nodes.size === 0) {
-						// A node killed by stop() also ends here; only an untouched
-						// generation means the utterance really played out.
-						if (startedIn === generation) {
-							diag(`play.drain blocks=${blocks} sec=${seconds.toFixed(1)}`);
-						}
+						// A node killed by stop() also ends here, and a starve
+						// empties the queue mid-reply: the drain line is only due
+						// once nothing arrives afterwards.
+						scheduleDrain(startedIn);
 						publish(false);
 					}
 				};
+			};
+
+			/** Bytes of mono 16-bit PCM expressed as milliseconds at this rate. */
+			const bytesMs = (bytes) => (bytes / 2 / playbackRate) * 1000;
+
+			const clearPreBuffer = () => {
+				if (preBufferTimer !== undefined) {
+					clearTimeout(preBufferTimer);
+					preBufferTimer = undefined;
+				}
+			};
+
+			const clearDrain = () => {
+				if (drainTimer !== undefined) {
+					clearTimeout(drainTimer);
+					drainTimer = undefined;
+				}
+			};
+
+			/**
+			 * Report `play.drain` once the queue has been empty for a moment.
+			 *
+			 * An empty node set is not the end of a reply: UTS can pause between
+			 * chunks, and a starve empties the queue too. Reporting after
+			 * `DRAIN_SETTLE_MS` without a new block keeps one honest line per
+			 * utterance instead of one per gap.
+			 */
+			const scheduleDrain = (startedIn) => {
+				clearDrain();
+				drainTimer = setTimeout(() => {
+					drainTimer = undefined;
+					if (nodes.size > 0 || pending.length > 0) return;
+					// Bumped by stop(): a barge-in is not a drain.
+					if (startedIn !== generation || drainReported) return;
+					drainReported = true;
+					diag(`play.drain blocks=${blocks} sec=${seconds.toFixed(1)}`);
+				}, DRAIN_SETTLE_MS);
+			};
+
+			/**
+			 * Start playback with whatever cushion was collected.
+			 *
+			 * Called when the cushion is full or when the wait cap expires: a
+			 * short reply may never carry `PREBUFFER_MS` of audio, and making the
+			 * user wait for a buffer that cannot fill would only add latency.
+			 */
+			const releasePreBuffer = () => {
+				if (preBuffered) return;
+				preBuffered = true;
+				clearPreBuffer();
+				const buffered = Math.round(bytesMs(preBufferBytes));
+				const waited = preBufferAt === 0 ? 0 : Date.now() - preBufferAt;
+				preBufferBytes = 0;
+				preBufferAt = 0;
+				diag(`play.pre buffer=${buffered}ms waited=${waited}ms`);
+				flush();
+			};
+
+			/**
+			 * Place one decoded block: into the cushion before playback starts,
+			 * straight onto the queue afterwards.
+			 */
+			const enqueue = (block) => {
+				const audio = ensureContext();
+				if (!preBuffered) {
+					pending.push(block);
+					preBufferBytes += block.byteLength;
+					if (preBufferAt === 0) preBufferAt = Date.now();
+					if (bytesMs(preBufferBytes) >= PREBUFFER_MS) {
+						releasePreBuffer();
+						return;
+					}
+					if (preBufferTimer === undefined) {
+						preBufferTimer = setTimeout(() => {
+							preBufferTimer = undefined;
+							if (!preBuffered && pending.length > 0) releasePreBuffer();
+						}, PREBUFFER_MAX_WAIT_MS);
+					}
+					return;
+				}
+				if (audio !== undefined && audio.state === "running") schedule(block);
+				else pending.push(block);
+				if (audio !== undefined && audio.state !== "running") flush();
 			};
 
 			const flush = () => {
@@ -397,6 +673,8 @@ window.__ModuleLoader__.load({
 					armGesture();
 					return;
 				}
+				// Still filling the cushion: hold the queue until it is released.
+				if (!preBuffered) return;
 				// A suspended context would have scheduled everything in the past;
 				// restart the clock so the first block is heard in full.
 				if (nextTime < audio.currentTime) nextTime = 0;
@@ -406,7 +684,7 @@ window.__ModuleLoader__.load({
 			};
 
 			return {
-				/** Append one binary frame (16 kHz / 16 bit mono) from the host. */
+				/** Append one binary frame (mono 16-bit, `playbackRate` Hz) from the host. */
 				push(data) {
 					const bytes = new Uint8Array(data);
 					if (bytes.length === 0) return;
@@ -418,10 +696,7 @@ window.__ModuleLoader__.load({
 					if (usable === 0) return;
 					const samples = new Int16Array(merged.buffer, merged.byteOffset, usable / 2);
 					const block = Int16Array.from(samples);
-					const audio = ensureContext();
-					if (audio !== undefined && audio.state === "running") schedule(block);
-					else pending.push(block);
-					if (audio !== undefined && audio.state !== "running") flush();
+					enqueue(block);
 					// A gap inside one reply (host synthesising the next chunk, or a
 					// dead stream) leaves blocks queued with nothing scheduled. One
 					// line per gap, 0.8 s in.
@@ -433,6 +708,15 @@ window.__ModuleLoader__.load({
 						}
 					}, 800);
 				},
+				/**
+				 * Set the rate of the next frames (from `speak-start`). Buffered
+				 * audio is left alone: it was decoded at the previous rate.
+				 */
+				setSampleRate(rate) {
+					if (!Number.isFinite(rate) || rate <= 0 || rate === playbackRate) return;
+					playbackRate = rate;
+					diag(`play.rate hz=${rate}`);
+				},
 				/** Forget buffered audio after a `speak-start` for a different reply. */
 				reset() {
 					carry = new Uint8Array(0);
@@ -440,6 +724,13 @@ window.__ModuleLoader__.load({
 					nextTime = 0;
 					blocks = 0;
 					seconds = 0;
+					clearPreBuffer();
+					clearDrain();
+					preBuffered = false;
+					preBufferBytes = 0;
+					preBufferAt = 0;
+					starveAt = 0;
+					drainReported = false;
 					if (stallTimer !== undefined) {
 						clearTimeout(stallTimer);
 						stallTimer = undefined;
@@ -460,10 +751,21 @@ window.__ModuleLoader__.load({
 					carry = new Uint8Array(0);
 					pending = [];
 					nextTime = 0;
+					clearPreBuffer();
+					clearDrain();
+					preBuffered = false;
+					preBufferBytes = 0;
+					preBufferAt = 0;
 					diag(`play.stop reason=${reason} blocks=${blocks} sec=${seconds.toFixed(1)} scheduled=${blocks}`);
 					publish(false);
 				},
+				/**
+				 * Whether a reply is audible, or about to be. While the cushion is
+				 * filling nothing is playing yet, and reporting otherwise would let
+				 * the VAD estimate its echo floor from silence.
+				 */
 				busy() {
+					if (!preBuffered) return false;
 					return nodes.size > 0 || pending.length > 0;
 				},
 				onChange(listener) {
@@ -525,7 +827,9 @@ window.__ModuleLoader__.load({
 			 * Numbers and state names only: never user text or audio.
 			 */
 			const sendDiag = (text) => {
-				const line = String(text ?? "").slice(0, DIAG_MAX_CHARS);
+				// Every line carries the page id: the host cannot derive it, and
+				// two module instances in one document both look like `cid=cN`.
+				const line = `page=${pageId()} ${String(text ?? "")}`.slice(0, DIAG_MAX_CHARS);
 				if (line === "") return;
 				const now = Date.now();
 				// The same line repeated (a stall report per chunk) is noise.
@@ -743,16 +1047,42 @@ window.__ModuleLoader__.load({
 					};
 
 		/**
-		 * The voice core lives at module scope, not inside the React tree.
+		 * The voice core lives at page scope, not inside the React tree.
 		 *
 		 * The composer re-renders (and remounts its toolbar slot) whenever the
 		 * conversation streams; a core owned by the component was therefore
 		 * rebuilt several times a minute, and every teardown closed the socket
 		 * and stopped the speaker mid-reply. One page, one socket, one speaker:
 		 * the component only renders the snapshot and forwards clicks.
+		 *
+		 * The slot is on `window` rather than in this module because the bundle
+		 * itself can run twice in one document. Two module instances with a
+		 * module-local core meant two microphones and two sockets, so every
+		 * utterance was transcribed twice.
 		 */
 		let voiceCore;
-		let pagehideBound = false;
+		/** Whether this module instance already reported reusing the shared core. */
+		let reuseLogged = false;
+
+		/** Attach the teardown hook once per page, and always to the shared core. */
+		function bindPagehide() {
+			if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+			if (window[PAGEHIDE_KEY] === true) return;
+			try {
+				Object.defineProperty(window, PAGEHIDE_KEY, {
+					value: true,
+					configurable: true,
+					writable: true,
+					enumerable: false,
+				});
+			} catch {
+				return;
+			}
+			window.addEventListener("pagehide", () => {
+				const core = window[CORE_KEY];
+				if (core !== undefined && core !== null) core.dispose();
+			});
+		}
 
 		function loadThreshold() {
 			const stored = readNumber(THRESHOLD_KEY, DEFAULT_THRESHOLD_DB);
@@ -1267,6 +1597,14 @@ window.__ModuleLoader__.load({
 						// A new reply replaces whatever is still being heard.
 						speaker.stop("speak-start-replace");
 						speaker.reset();
+						// The host states the frame rate and engine of this reply;
+						// 16 kHz is the default when a reply says nothing (older host).
+						const rate = Number(message.sampleRate);
+						const hz = Number.isFinite(rate) && rate >= 8000 && rate <= 48000 ? rate : SAMPLE_RATE;
+						speaker.setSampleRate(hz);
+						if (message.engine === "uts" || message.engine === "v2") {
+							link.sendDiag(`speak.start engine=${message.engine} hz=${hz}`);
+						}
 						console.debug(`[xfyun-voice] speak-start id=${message.id ?? ""}`);
 						return;
 					}
@@ -1533,27 +1871,45 @@ window.__ModuleLoader__.load({
 
 		/** Lazily build the page's single voice core, and hook page teardown once. */
 		function getVoiceCore() {
-			if (voiceCore !== undefined) return voiceCore;
-			voiceCore = createVoiceCore();
-			if (
-				!pagehideBound &&
-				typeof window !== "undefined" &&
-				typeof window.addEventListener === "function"
-			) {
-				pagehideBound = true;
-				window.addEventListener("pagehide", () => {
-					const core = voiceCore;
-					if (core !== undefined) core.dispose();
-				});
+			const shared = typeof window === "undefined" ? undefined : window[CORE_KEY];
+			// Another copy of this module already built the page's core.
+			if (shared !== undefined && shared !== null) {
+				voiceCore = shared;
+				if (!reuseLogged) {
+					reuseLogged = true;
+					shared.link?.sendDiag?.("core.reuse");
+				}
+				return shared;
 			}
+			if (voiceCore === undefined) voiceCore = createVoiceCore();
+			try {
+				if (typeof window !== "undefined" && window[CORE_KEY] !== voiceCore) {
+					Object.defineProperty(window, CORE_KEY, {
+						value: voiceCore,
+						configurable: true,
+						writable: true,
+						enumerable: false,
+					});
+				}
+			} catch {
+				/* a frozen window: the module-local core still works */
+			}
+			bindPagehide();
 			return voiceCore;
 		}
 
 		/** Test hook: tear the singleton down so each case starts from zero. */
 		function resetVoiceCoreForTests() {
-			const core = voiceCore;
+			const local = voiceCore;
+			const shared = typeof window === "undefined" ? undefined : window[CORE_KEY];
 			voiceCore = undefined;
-			if (core !== undefined) core.dispose();
+			reuseLogged = false;
+			try {
+				if (typeof window !== "undefined") delete window[CORE_KEY];
+			} catch {}
+			for (const core of new Set([local, shared])) {
+				if (core !== undefined && core !== null) core.dispose();
+			}
 		}
 
 		function MicButton(props) {
@@ -1701,7 +2057,9 @@ window.__ModuleLoader__.load({
 								cursor: "pointer",
 							},
 						},
-						SPEAK_VOICES.map((value) => h("option", { key: value, value }, VOICE_LABELS[value])),
+						SPEAK_VOICE_ENTRIES.map((entry) =>
+							h("option", { key: entry.vcn, value: entry.vcn }, entry.label),
+						),
 					)
 				: null;
 
@@ -1814,6 +2172,11 @@ window.__ModuleLoader__.load({
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.resetVoiceCoreForTests = resetVoiceCoreForTests;
+		// Test hooks: the same routing rule and voice list the UI runs on.
+		exports.speakEngineFor = speakEngineFor;
+		exports.speakVoices = SPEAK_VOICE_ENTRIES;
+		exports.defaultVcn = DEFAULT_VCN;
+		exports.readVoice = readVoice;
 		return module.exports;
 	},
 });

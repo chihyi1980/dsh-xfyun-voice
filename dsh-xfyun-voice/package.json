@@ -1,8 +1,8 @@
 {
   "name": "dsh-xfyun-voice",
-  "version": "0.3.0",
+  "version": "0.4.2",
   "private": true,
-  "description": "iFlytek iat/tts voice input + spoken replies + full-duplex barge-in for DeepSeek Harness",
+  "description": "iFlytek iat/tts voice input + spoken replies (v2 + ultra-realistic UTS) + full-duplex barge-in for DeepSeek Harness",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
