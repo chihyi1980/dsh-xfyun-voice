@@ -182,6 +182,13 @@ const VAD_LOG_MS = 2000;
  */
 const FALLBACK_RETRY_MS = 300;
 
+/**
+ * How long a reply held for an open microphone stays worth speaking. Past this
+ * the conversation has moved on, and replaying it would be a surprise rather
+ * than a recovery.
+ */
+const PENDING_TTL_MS = 30_000;
+
 /** Monotonic short id per accepted connection (`c1`, `c2`, …), for the journal. */
 let connectionSeq = 0;
 
@@ -392,6 +399,11 @@ export class Utterance {
     this.socket = socket;
     this.log = log;
     this.id = id;
+    /**
+     * Raw text as handed in. Kept so a reply cancelled before its first audio
+     * frame can be held for later instead of being lost.
+     */
+    this.text = typeof text === "string" ? text : "";
     /** Session this reply belongs to; the browser ignores other sessions' replies. */
     this.sessionId = sessionId;
     /** Document id of the connection this reply is announced on, for the journal. */
@@ -1024,7 +1036,7 @@ class Take {
  * @param cid - short stable id assigned by the gateway (`c1`, `c2`, …).
  * @returns the connection state plus its teardown.
  */
-function attachConnection(socket, logger, onClose, cid, page) {
+export function attachConnection(socket, logger, onClose, cid, page) {
   let current;
   /** Diagnostic counters for inbound audio: frame count is binary-message count. */
   const stats = { frames: 0, bytes: 0 };
@@ -1046,6 +1058,11 @@ function attachConnection(socket, logger, onClose, cid, page) {
     focus: undefined,
     /** Microphone busy: hold spoken replies so the assistant never talks into the mic. */
     mic: false,
+    /**
+     * Reply that arrived while the microphone was open: `{ text, id, session, at }`.
+     * Spoken once the microphone closes, if it is still fresh enough to matter.
+     */
+    pendingSpeak: undefined,
     utterance: undefined,
     /** Voice and prosody for this connection; the browser may change them. */
     speakSettings: { ...DEFAULT_SPEAK },
@@ -1064,6 +1081,14 @@ function attachConnection(socket, logger, onClose, cid, page) {
   };
 
   const speak = (text, id, sessionId) => {
+    if (state.mic) {
+      // Talking into an open microphone is worse than waiting: keep the reply
+      // and say it the moment the microphone closes.
+      holdSpeak(text, id, sessionId);
+      return false;
+    }
+    // The reply just handed in supersedes anything still held from before.
+    state.pendingSpeak = undefined;
     stopSpeaking();
     const utterance = new Utterance(
       socket,
@@ -1079,14 +1104,72 @@ function attachConnection(socket, logger, onClose, cid, page) {
     );
     state.utterance = utterance;
     utterance.start();
+    return true;
   };
   state.speakNow = speak;
   state.stopSpeaking = stopSpeaking;
+
+  /**
+   * Park a reply until the microphone closes.
+   *
+   * A newer reply replaces an older held one: resuming speech from two turns
+   * back would be confusing, and `resumePending` also caps how late a replay
+   * may start. Empty text is not worth holding at all.
+   * @returns whether anything was held.
+   */
+  function holdSpeak(text, id, sessionId) {
+    if (typeof text !== "string" || text.trim() === "") return false;
+    const session = sessionId ?? state.focus;
+    const previous = state.pendingSpeak;
+    if (previous !== undefined) {
+      logger?.info?.(`xfyun-voice: speak.hold.replace cid=${cid} old-id=${previous.id} new-id=${id}`);
+    }
+    state.pendingSpeak = { text, id, session, at: Date.now() };
+    logger?.info?.(`xfyun-voice: speak.hold cid=${cid} id=${id} chars=${text.length} session=${session ?? "(none)"}`);
+    return true;
+  }
+
+  /** Speak the held reply, once it may be spoken. */
+  function resumePending() {
+    const pending = state.pendingSpeak;
+    if (pending === undefined) return;
+    // Same delivery rule as the first round: only the focused session's reply
+    // belongs to this connection, and only when nothing is playing.
+    if (state.utterance !== undefined || !state.speak || state.focus !== pending.session) return;
+    state.pendingSpeak = undefined;
+    const waited = Date.now() - pending.at;
+    if (waited > PENDING_TTL_MS) {
+      logger?.info?.(`xfyun-voice: speak.drop cid=${cid} id=${pending.id} reason=ttl waitedMs=${waited}`);
+      return;
+    }
+    logger?.info?.(`xfyun-voice: speak.resume cid=${cid} id=${pending.id} waitedMs=${waited}`);
+    speak(pending.text, pending.id, pending.session);
+  }
+
+  /**
+   * The microphone opened: stop the reply in progress.
+   *
+   * Audio already played is a barge-in — the user is talking over the assistant
+   * and the rest is meant to stop. A reply that never produced a frame was not
+   * heard at all, so its text is held and spoken after the microphone closes.
+   */
+  function cancelForMic() {
+    const utterance = state.utterance;
+    if (utterance === undefined) return;
+    state.utterance = undefined;
+    const audible = utterance.sentBytes > 0;
+    const held = audible ? false : holdSpeak(utterance.text, utterance.id, utterance.sessionId);
+    utterance.cancel();
+    logger?.info?.(
+      `xfyun-voice: speak.cancel id=${utterance.id} reason=mic-open audible=${audible ? 1 : 0} bytes=${utterance.sentBytes} pending=${held ? 1 : 0}`,
+    );
+  }
 
   /** Drop every in-flight stream owned by this connection. */
   const detach = () => {
     current?.cancel();
     current = undefined;
+    state.pendingSpeak = undefined;
     stopSpeaking();
   };
 
@@ -1132,6 +1215,15 @@ function attachConnection(socket, logger, onClose, cid, page) {
     }
     if (type === "speak-cancel") {
       const id = typeof message.id === "string" && message.id !== "" ? message.id : undefined;
+      // A barge-in takes the turn away: a reply still held for later must not
+      // come back once the user has moved on.
+      const held = state.pendingSpeak;
+      state.pendingSpeak = undefined;
+      if (held !== undefined) {
+        logger?.info?.(
+          `xfyun-voice: speak.drop cid=${cid} id=${held.id} reason=cancel waitedMs=${Date.now() - held.at}`,
+        );
+      }
       if (!stopSpeaking(id)) logger?.info?.(`xfyun-voice: speak-cancel cid=${cid} id=${id ?? "(all)"} nothing-playing`);
       return;
     }
@@ -1168,7 +1260,8 @@ function attachConnection(socket, logger, onClose, cid, page) {
     }
     if (type === "mic") {
       state.mic = message.active === true;
-      if (state.mic) stopSpeaking();
+      if (state.mic) cancelForMic();
+      else resumePending();
       return;
     }
     if (type === "vad-level") {
@@ -1369,6 +1462,8 @@ export function createGateway(options = {}) {
    */
   function speak(sessionId, text) {
     let delivered = 0;
+    /** Replies parked until their microphone closes; not spoken yet. */
+    let held = 0;
     /** Why each idle browser stayed silent, with its cid, for the skip line below. */
     const skipped = new Set();
     /** Browsers showing some other session, as `cid:session`: never ours to take. */
@@ -1383,16 +1478,21 @@ export function createGateway(options = {}) {
         if (state.focus !== undefined) elsewhere.push(`${state.cid}:${state.focus}`);
         continue;
       }
-      if (state.mic) {
-        skipped.add("mic-open:" + state.cid);
+      // `speakNow` holds the reply itself when the microphone is open, so an
+      // open mic used to lose the reply; now it only delays it.
+      if (state.speakNow(text, randomUUID(), sessionId) === false) {
+        held += 1;
         continue;
       }
-      state.speakNow(text, randomUUID(), sessionId);
       delivered += 1;
     }
     // The return value stays the first-round count: a retry must not change what
     // callers see, and must never replay the reply on more than one connection.
     if (delivered > 0) return delivered;
+
+    // A held reply is already queued on this connection: retrying elsewhere
+    // would say it twice.
+    if (held > 0) return delivered;
 
     // Some browser is showing a different session: that tab is not ours to talk
     // over, and waiting cannot change whose slot it shows, so drop the reply.

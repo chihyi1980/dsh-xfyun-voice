@@ -2,7 +2,7 @@
 
 DSH（DeepSeek Harness）的訊飛語音插件：**耳朵**（iat 語音轉文字）、**嘴巴**（tts 朗讀回覆，v2 與超擬人 UTS 雙引擎）、以及**全雙工插話**（朗讀中偵測到你開口，立刻停止朗讀、取消該回合，改聽你說）。
 
-版本 `0.4.2` ・ Node.js `>= 20` ・ 授權 `UNLICENSED`（尚未決定授權條款）
+版本 `0.4.3` ・ Node.js `>= 20` ・ 授權 `UNLICENSED`（尚未決定授權條款）
 
 ## 架構
 
@@ -212,7 +212,7 @@ UTS 首幀比 v2 慢約 0.4 秒，音質明顯更好。`selftest-speak.mjs` 直�
 
 ## 行為
 
-**手動錄音（麥克風圖示）**：點一下開始、再點一下停止；辨識結果寫進輸入框並送出。若當下正在朗讀，會先停止朗讀、取消該回合，再送出新的語音輸入。
+**手動錄音（麥克風圖示）**：點一下開始、再點一下停止；辨識結果寫進輸入框並送出。若當下正在朗讀，會先停止朗讀、取消該回合，再送出新的語音輸入。若被取消的那段還沒送出任何音訊（`bytes=0`），host 會留下它的文字，等麥克風關閉後補唸。
 
 **朗讀開關（喇叭圖示）**：預設開啟，狀態存在 `localStorage`。關閉時同時停止播放並通知 host 不再朗讀。
 
@@ -233,7 +233,11 @@ UTS 首幀比 v2 慢約 0.4 秒，音質明顯更好。`selftest-speak.mjs` 直�
 
 播放中的判定取「絕對門檻 + `ECHO_MARGIN_DB`」與「回音地板 + `ECHO_LIFT_DB`」兩者中較高者；回音地板是播放期間用 1.5 秒時間常數的指數移動平均估出來的，每次播放重新估計。插話會依序：停止播放 → 送出 `speak-cancel` 停止 host 端合成 → 取消當前回合 → 開始收音。沒在播放時只開始收音，不會取消回合。
 
-**自動朗讀**：host 監聽 session 事件，`turn/end` 之後把該回合的 assistant 文字唸出來。被中斷（`aborted`）的回合不唸；朗讀只派給 `speak-focus` 指向該 session 的分頁，麥克風開著時不唸；回覆會先清掉 markdown 記號（code fence 唸成「（程式碼，略）」、表格與 URL 略過），上限 2000 字，依句子切成每塊不超過 4000 bytes 的請求。
+**自動朗讀**：host 監聽 session 事件，`turn/end` 之後把該回合的 assistant 文字唸出來。被中斷（`aborted`）的回合不唸；朗讀只派給 `speak-focus` 指向該 session 的分頁，麥克風開著時先暫存、關閉後補唸；回覆會先清掉 markdown 記號（code fence 唸成「（程式碼，略）」、表格與 URL 略過），上限 2000 字，依句子切成每塊不超過 4000 bytes 的請求。
+
+**麥克風開著時的回覆**：host 不對開著的麥克風講話，但也不再把回覆丟掉。回覆該送到某條連線、而該連線 `state.mic === true` 時，文字存進那條連線的 `pendingSpeak`（`{ text, id, session, at }`），記 `speak.hold`；只保留最新一段，被新的回覆覆蓋時記 `speak.hold.replace`。麥克風關閉（`{type:"mic", active:false}`）且該分頁仍 focus 在該 session、朗讀開關仍開、沒有其他朗讀在進行時，立刻補唸並記 `speak.resume`。放超過 30 秒（`PENDING_TTL_MS`）就不再補唸，記 `speak.drop reason=ttl`；使用者插話送出的 `speak-cancel` 也會清掉 pending（`speak.drop reason=cancel`），他已經打斷了，不該再唸舊的。
+
+麥克風打開時若有一段朗讀正在合成、但還沒送出任何音訊（`bytes=0`），host 會取消它並把文字存進 pending，等關麥後補唸（`speak.cancel reason=mic-open audible=0 pending=1`）。已經出過聲的才算是使用者插話，直接停止且不補唸（`audible=1`）。
 
 **localStorage 鍵名**：
 
@@ -271,7 +275,11 @@ xfyun-voice: client.log cid=c3 page=ab12cd34 play.begin blocks=1 audio=running
 | `vad.barge` | 觸發插話（`db` 實測音量、`thr` 當時門檻） |
 | `vad.echo-guard` | 每次播放最多一行：音量被回音門檻擋住，回覆沒被切斷 |
 | `vad.level` | host 端每 2 秒一行的音量校準（`db` / `playing` / `threshold` / `floor`） |
-| `speak.start` / `speak.end` / `speak.skip` / `speak.fallback` / `speak.cancel` | host 端朗讀生命週期；`speak.start` 帶 `pages`、`engine` 與 `vcn`，`skip` 會帶原因（`speak-off`、`focus-mismatch`、`mic-open`、`no-connection`…）；`speak.skipped` 另帶 `pages=`（當時所有連線的 page）方便判斷派送對象 |
+| `speak.start` / `speak.end` / `speak.skip` / `speak.fallback` | host 端朗讀生命週期；`speak.start` 帶 `pages`、`engine` 與 `vcn`，`skip` 會帶原因（`speak-off`、`focus-mismatch`、`no-connection`…）；`speak.skipped` 另帶 `pages=`（當時所有連線的 page）方便判斷派送對象 |
+| `speak.hold` / `speak.hold.replace` | 麥克風開著，回覆先暫存、等關麥後補唸（`cid` / `id` / `chars` / `session`）；`replace` 表示新的回覆覆蓋了還沒唸的舊的（`old-id` → `new-id`），同一時間只補唸最新一段 |
+| `speak.resume` | 關麥後補唸暫存的回覆（`id`、`waitedMs`＝從暫存到補唸隔了多久） |
+| `speak.drop` | 暫存的回覆沒有補唸：`reason=ttl`（超過 30 秒，`waitedMs` 是實際間隔）、`reason=cancel`（使用者插話取消） |
+| `speak.cancel` | 朗讀被主動停止（`id`）；`reason=mic-open` 時另帶 `audible=1\|0`（是否已經出過聲）、`bytes=`（已送出的音訊量）與 `pending=1\|0`（是否存進 `pendingSpeak` 等關麥後補唸） |
 | `speak.uts-fail` | UTS 合成失敗，準備回退 v2（`code` 是 UTS 的 `header.code`，訊息截到 200 字） |
 | `speak.uts-fallback` | 回退 v2（`aisjiuxu`）成功，該塊仍有聲音 |
 | `speak.fail` | 回退也失敗：只跳過該塊，後續塊照常 |
@@ -281,7 +289,7 @@ xfyun-voice: client.log cid=c3 page=ab12cd34 play.begin blocks=1 audio=running
 | `conn.dup page=… old=cN new=cM` | 新連線與既有連線的 `page` 相同：同一個頁面裡跑了兩份 client（bundle 被載入兩次、HMR、或插件註冊兩次）。**目前只記錄、不自動踢掉舊連線**；若同時看到兩條都在收音，就是這個情境 |
 | `conn.open` / `conn.close` | 連線建立/關閉，帶 `cid`、`page` 與當下連線總數 `total` |
 
-排查「回覆沒聲音」的順序：`turn.end … spoken=N`（有沒有派送）→ `speak.skip reason=…`（為什麼沒派）→ `speak.start` / `speak.end`（host 有沒有合成）→ `play.begin` / `play.stall`（瀏覽器有沒有播）。
+排查「回覆沒聲音」的順序：`turn.end … spoken=N`（有沒有派送）→ `speak.skip reason=…`／`speak.hold`（為什麼沒派：被跳過，還是先暫存等麥克風關閉）→ `speak.resume`／`speak.drop`（暫存的回覆後來有沒有補唸）→ `speak.start` / `speak.end`（host 有沒有合成）→ `play.begin` / `play.stall`（瀏覽器有沒有播）。
 
 > **分享日誌前先遮蔽。** 診斷刻意只記數字與狀態名，但 `xfyun-voice: emit final text="…"` 會把辨識出的文字（也就是你說的內容）寫進日誌。要貼日誌給別人時請自行遮蔽這幾行。
 
@@ -297,7 +305,7 @@ node selftest.mjs             # iat：真實辨識整條鏈路（沒 /tmp/xfyun-
 
 - `selftest-client.mjs` 不需要憑證、不需要網路。
 - `selftest-speak.mjs` 與 `selftest.mjs` 需要可用的訊飛憑證（環境變數或 `secrets.json`）。**沒有憑證時印出 `SKIP:` 並以 0 結束**，不會出現一串 FAIL：所有階段都會跳過。
-- `selftest-speak.mjs` 的階段：`[0]` 音色清單斷言（66 = 61 UTS + 5 v2、無重複，不需連線）、`[0a]` 路由斷言（不需連線）、`[0b]` 直接向 UTS 合成兩個 x6 音色並印出首幀/幀數/bytes（驗證 `status=2`）、`[1]` 預設 UTS 音色朗讀（並斷言 `speak-start` 的 `engine` / `sampleRate`）、`[2]` 取消、`[3]` 自動朗讀與靜音條件、`[4]` 被中斷的回合、`[5]` v2 音色仍走舊服務、`[6]` 用不存在的 `x6_no_such_voice` 驗證回退 v2 後仍有音訊。`[0b]` 與 `[6]` 會真的呼叫 UTS，會消耗少量字符額度。
+- `selftest-speak.mjs` 的階段：`[0]` 音色清單斷言（66 = 61 UTS + 5 v2、無重複，不需連線）、`[0a]` 路由斷言（不需連線）、`[0b]` 直接向 UTS 合成兩個 x6 音色並印出首幀/幀數/bytes（驗證 `status=2`）、`[1]` 預設 UTS 音色朗讀（並斷言 `speak-start` 的 `engine` / `sampleRate`）、`[2]` 取消、`[3]` 自動朗讀與靜音條件、`[4]` 被中斷的回合、`[5]` v2 音色仍走舊服務、`[6]` 用不存在的 `x6_no_such_voice` 驗證回退 v2 後仍有音訊、`[7]` 麥克風開著時的暫存／補唸／TTL 丟棄（用假的 socket 與假的合成連線，不連網、不計費）。`[0b]` 與 `[6]` 會真的呼叫 UTS，會消耗少量字符額度。
 - `selftest.mjs` 可加參數指定句子：`node selftest.mjs "要合成的句子"`。
 - `selftest.mjs` 對上游延遲有一次性重試：訊飛偶爾超過 host 的 9 秒等待才回最終結果，重試一次用來區分網路抖動與真的斷鏈。
 

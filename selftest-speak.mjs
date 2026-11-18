@@ -24,6 +24,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  attachConnection,
   createGateway,
   createTurnTracker,
   cleanForSpeech,
@@ -518,6 +519,154 @@ check(
   !fallbackRecord.sent.some((message) => message.type === "speak-error"),
   "回退成功時不送 speak-error",
 );
+
+/* ---------------- 7. held reply while the microphone is open ---------------- */
+// Driven through the real connection state with a fake socket, so nothing here
+// opens a synthesis connection: the point under test is when a reply is held,
+// resumed, or dropped — not the service.
+console.log("\n[7] 麥克風開著時暫存回覆，關閉後補唸（假 socket，不連網）");
+const realWebSocket = globalThis.WebSocket;
+
+/** Stands in for the upstream synthesis socket: one audio frame, then status=2. */
+class FakeSynthesisSocket {
+  /** `false` keeps the reply at zero bytes, like a slow or cancelled synthesis. */
+  static respond = true;
+
+  constructor() {
+    this.readyState = 1;
+    queueMicrotask(() => this.onopen?.());
+  }
+
+  send() {
+    if (!FakeSynthesisSocket.respond) return;
+    queueMicrotask(() => {
+      if (this.readyState !== 1) return;
+      const audio = Buffer.alloc(3200, 7).toString("base64");
+      this.onmessage?.({ data: JSON.stringify({ header: { code: 0 }, payload: { audio: { status: 0, audio } } }) });
+      this.onmessage?.({ data: JSON.stringify({ header: { code: 0 }, payload: { audio: { status: 2 } } }) });
+    });
+  }
+
+  close() {
+    this.readyState = 3;
+  }
+}
+
+globalThis.WebSocket = FakeSynthesisSocket;
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+/** One browser connection on a fake socket, with the journal captured. */
+function fakeConnection(cid) {
+  const sent = [];
+  const logs = [];
+  let binaryBytes = 0;
+  const socket = {
+    handlers: {},
+    send(text) {
+      sent.push(JSON.parse(text));
+    },
+    sendBinary(buffer) {
+      binaryBytes += buffer.length;
+    },
+  };
+  const quiet = (line) => logs.push(String(line));
+  const { state, detach } = attachConnection(socket, { info: quiet, warn: quiet, error: quiet }, () => {}, cid, "fakepage");
+  return {
+    state,
+    logs,
+    sent,
+    detach,
+    binaryBytes: () => binaryBytes,
+    tell: (message) => socket.handlers.onText(JSON.stringify(message)),
+  };
+}
+
+const fake = fakeConnection("c99");
+const holdSession = "hold-session";
+fake.tell({ type: "speak-mode", enabled: true });
+fake.tell({ type: "speak-focus", sessionId: holdSession });
+
+// 1. Microphone open: the reply is parked, not announced.
+fake.tell({ type: "mic", active: true });
+fake.state.speakNow("麥克風開著時來的回覆。", "hold-1", holdSession);
+await settle();
+check(fake.state.pendingSpeak?.id === "hold-1", "mic 開著時 speak 進 pending", String(fake.state.pendingSpeak?.id));
+check(
+  !fake.sent.some((message) => message.type === "speak-start"),
+  "mic 開著時不送 speak-start",
+  `sent=${fake.sent.map((message) => message.type).join(",")}`,
+);
+check(
+  fake.logs.some((line) => line.includes("speak.hold cid=c99") && line.includes("id=hold-1") && line.includes("chars=")),
+  "記 speak.hold cid=… id=… chars=…",
+  fake.logs.find((line) => line.includes("speak.hold")),
+);
+
+// 2. Microphone closed: the held reply is spoken now.
+fake.tell({ type: "mic", active: false });
+await settle();
+check(
+  fake.sent.some((message) => message.type === "speak-start" && message.id === "hold-1"),
+  "mic 關閉後送出 speak-start",
+  `sent=${fake.sent.map((message) => message.type).join(",")}`,
+);
+check(fake.state.pendingSpeak === undefined, "補唸後清掉 pending", String(fake.state.pendingSpeak?.id));
+check(
+  fake.logs.some((line) => line.includes("speak.resume cid=c99") && line.includes("id=hold-1") && line.includes("waitedMs=")),
+  "記 speak.resume cid=… id=… waitedMs=…",
+  fake.logs.find((line) => line.includes("speak.resume")),
+);
+check(fake.binaryBytes() > 0, "補唸真的送出音訊", `bytes=${fake.binaryBytes()}`);
+
+// 3. A reply cancelled before its first frame is not lost: its text is held.
+FakeSynthesisSocket.respond = false;
+fake.tell({ type: "speak", id: "hold-2", text: "還沒出聲就被麥克風打斷的回覆。" });
+await settle();
+fake.tell({ type: "mic", active: true });
+await settle();
+check(fake.state.pendingSpeak?.id === "hold-2", "bytes=0 的 utterance 被取消後文字進 pending", String(fake.state.pendingSpeak?.id));
+check(
+  fake.logs.some(
+    (line) => line.includes("speak.cancel") && line.includes("reason=mic-open") && line.includes("audible=0") && line.includes("pending=1"),
+  ),
+  "記 speak.cancel reason=mic-open audible=0 pending=1",
+  fake.logs.find((line) => line.includes("reason=mic-open")),
+);
+
+// 4. Too old to be worth hearing: dropped on resume, never spoken.
+// The reply was announced before the microphone opened, so the check is that
+// the resume adds no second speak-start.
+const startsBeforeTtl = fake.sent.filter((message) => message.type === "speak-start").length;
+fake.state.pendingSpeak.at = Date.now() - 31_000;
+fake.tell({ type: "mic", active: false });
+await settle();
+check(
+  fake.sent.filter((message) => message.type === "speak-start").length === startsBeforeTtl,
+  "TTL 過期後不補唸",
+  `speak-start ${startsBeforeTtl} → ${fake.sent.filter((message) => message.type === "speak-start").length}`,
+);
+check(fake.state.pendingSpeak === undefined, "TTL 丟棄後清掉 pending", String(fake.state.pendingSpeak?.id));
+check(
+  fake.logs.some((line) => line.includes("speak.drop") && line.includes("reason=ttl") && line.includes("id=hold-2")),
+  "記 speak.drop reason=ttl id=…",
+  fake.logs.find((line) => line.includes("speak.drop")),
+);
+
+// 5. Only the newest held reply survives.
+FakeSynthesisSocket.respond = true;
+fake.tell({ type: "mic", active: true });
+fake.state.speakNow("第一段被暫存的回覆。", "hold-3", holdSession);
+fake.state.speakNow("第二段被暫存的回覆。", "hold-4", holdSession);
+await settle();
+check(fake.state.pendingSpeak?.id === "hold-4", "新的回覆覆蓋舊的 pending", String(fake.state.pendingSpeak?.id));
+check(
+  fake.logs.some((line) => line.includes("speak.hold.replace") && line.includes("old-id=hold-3") && line.includes("new-id=hold-4")),
+  "記 speak.hold.replace old-id=… new-id=…",
+  fake.logs.find((line) => line.includes("speak.hold.replace")),
+);
+
+fake.detach();
+globalThis.WebSocket = realWebSocket;
 
 /* ---------------- done ---------------- */
 try {
