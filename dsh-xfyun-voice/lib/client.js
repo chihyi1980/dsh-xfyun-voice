@@ -26,7 +26,13 @@ window.__ModuleLoader__.load({
 		const SAMPLE_RATE = 16000;
 		const FRAME_SAMPLES = 640; // 40 ms at 16 kHz
 		const OPEN_TIMEOUT_MS = 5000;
-		const FINAL_TIMEOUT_MS = 12000;
+		/**
+		 * How long to wait for the final transcript after releasing the mic.
+		 * Streaming answers in about a second, but the file-transcription mode
+		 * (`ost`) uploads the clip and waits for a job: 4–20 s is normal, so a
+		 * short timeout would report a timeout on a healthy answer.
+		 */
+		const FINAL_TIMEOUT_MS = 45000;
 		/**
 		 * Playback pacing. UTS delivers audio in bursts that can average slower
 		 * than real time, so the first block waits for a cushion, and every
@@ -44,10 +50,25 @@ window.__ModuleLoader__.load({
 		const DRAIN_SETTLE_MS = 250;
 		/** Audio kept before speech onset so the first syllable is not clipped. */
 		const PREROLL_MS = 400;
+		/**
+		 * Push-to-talk: how long to let the capture graph warm up after it opens.
+		 * `getUserMedia` plus `AudioContext.resume()` leave the first blocks muffled
+		 * (and auto-gain still ramping), and a take started immediately loses the
+		 * opening syllable — "一二" arriving as "三". Two blocks at 16 kHz come in
+		 * well inside this window, so the pre-roll has real audio by the time the
+		 * take starts.
+		 */
+		const GRAPH_SETTLE_MS = 260;
+		/**
+		 * How long a push-to-talk capture stays open after a take. Releasing it
+		 * immediately means the next press pays the cold start again (and loses
+		 * the opening syllable); a warm graph keeps that cost to once per session.
+		 */
+		const WARM_IDLE_MS = 20000;
 		/** Sustained level above threshold before a take starts. */
 		const ATTACK_MS = 100;
 		/** Sustained silence before a take is submitted. */
-		const RELEASE_MS = 800;
+		const RELEASE_MS = 1500;
 		/** Extra margin while the assistant is talking, to survive speaker echo. */
 		const ECHO_MARGIN_DB = 12;
 		const DEFAULT_THRESHOLD_DB = -42;
@@ -1246,8 +1267,8 @@ window.__ModuleLoader__.load({
 					conv.belowMs = 0;
 					setPhase("listening");
 				} else {
-					// Push-to-talk owns a temporary capture; conversation mode keeps it.
-					releaseGraph();
+					// Push-to-talk: keep the capture warm for the next press.
+					scheduleGraphRelease();
 					setPhase("error");
 				}
 				setHint(message);
@@ -1274,7 +1295,7 @@ window.__ModuleLoader__.load({
 						});
 					return;
 				}
-				releaseGraph();
+				scheduleGraphRelease();
 				setPhase("idle");
 				// A manual take may have cancelled the running turn; let that land
 				// before the new prompt, exactly like the conversation path does.
@@ -1503,6 +1524,16 @@ window.__ModuleLoader__.load({
 			};
 
 			/** Release the capture graph only; playback owns a different context. */
+			/** Close the capture after a quiet spell, unless a take needs it again. */
+			let graphReleaseTimer;
+			const scheduleGraphRelease = (delayMs = WARM_IDLE_MS) => {
+				clearTimeout(graphReleaseTimer);
+				graphReleaseTimer = setTimeout(() => {
+					graphReleaseTimer = undefined;
+					if (take === undefined && conv === undefined) releaseGraph();
+				}, delayMs);
+			};
+
 			const releaseGraph = () => {
 				const capture = graph;
 				graph = undefined;
@@ -1806,8 +1837,28 @@ window.__ModuleLoader__.load({
 				}
 				setPhase("connecting");
 				try {
+					clearTimeout(graphReleaseTimer);
+					graphReleaseTimer = undefined;
+					const warm = graph !== undefined && graph.ctx.state === "running";
 					await ensureGraph();
-					startTake(new Int16Array(0));
+					// A suspended audio context delivers no blocks at all: resume it on
+					// this press (a gesture is exactly what Chrome needs) before waiting.
+					if (graph !== undefined && graph.ctx.state !== "running") {
+						try {
+							await graph.ctx.resume();
+						} catch {
+							/* left suspended — the take will report no audio */
+						}
+					}
+					link.sendDiag(
+						`take.start warm=${warm ? 1 : 0} ctx=${graph !== undefined ? graph.ctx.state : "none"} preRollMs=${graph !== undefined ? Math.round(graph.preRollBytes / 32) : 0}`,
+					);
+					// A graph opened on this very press has no audio yet: give it time
+					// to deliver blocks, then hand the take everything captured so far.
+					// Without this the opening syllable is lost (see GRAPH_SETTLE_MS).
+					if (!warm) await new Promise((resolve) => setTimeout(resolve, GRAPH_SETTLE_MS));
+					const preRoll = graph !== undefined ? takePreRoll(graph) : new Int16Array(0);
+					startTake(preRoll);
 				} catch (error) {
 					releaseGraph();
 					setPhase("error");
@@ -1821,6 +1872,10 @@ window.__ModuleLoader__.load({
 			speaker.onChange(setSpeaking);
 			link.sendDiag("core.create");
 
+			// A returning user has already granted the microphone, so the capture
+			// can open without a prompt. Warming it here means the first press is as
+			// good as the fifth; on a cold press the opening syllable is lost while
+			// getUserMedia and the audio pipeline start up.
 			// Tell the host the current switches so spoken replies line up.
 			link.ensure().then(
 				(socket) => {

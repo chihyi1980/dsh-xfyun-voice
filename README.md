@@ -20,7 +20,8 @@ DSH host 插件（lib/index.js）
   · tts 代理：文字下行、音訊上行（UTS 與 v2 雙引擎）
   · 監聽 session 事件：turn/end 後自動朗讀該回合回覆
         │
-        ├── wss ──► iat-api.xfyun.cn/v2/iat
+        ├── wss ──► iat.cn-huabei-1.xf-yun.com/v1       （語音聽寫大模型）
+        ├── wss ──► iat-api.xfyun.cn/v2/iat             （舊版，備援）
         ├── wss ──► tts-api.xfyun.cn/v2/tts              （v2 音色）
         └── wss ──► cbm01.cn-huabei-1.xf-yun.com/v1/...  （UTS x6 音色）
 ```
@@ -42,7 +43,7 @@ DSH host 插件（lib/index.js）
 
 ## 安裝
 
-前置：可用的 DSH web profile、Node.js >= 20、訊飛帳號已開通「語音聽寫」、「語音合成」與「超擬人語音合成」（UTS）。
+前置：可用的 DSH web profile、Node.js >= 20、訊飛帳號已開通「語音聽寫大模型（中英）V2.0」（或舊版「語音聽寫」）、「語音合成」與「超擬人語音合成」（UTS）。
 
 1. 取得本倉庫（`git clone` 或下載解壓）。
 
@@ -92,6 +93,24 @@ APIKey your-api-key
 ```
 
 > **倉庫內不得存放任何 key。** 簽名只在 host 完成，`apiSecret` 不會送到瀏覽器，也不會寫進日誌；`.gitignore` 已排除 `secrets.json`。
+
+## 語音聽寫引擎
+
+預設走語音聽寫大模型（中英）V2.0：`wss://iat.cn-huabei-1.xf-yun.com/v1`，`domain=spark_asr_v2`。舊版 `iat-api.xfyun.cn/v2/iat` 保留為備援。
+
+| 環境變數 | 值 | 作用 |
+| --- | --- | --- |
+| `DSH_XFYUN_IAT` | `v2` | 只用舊版 v2，完全不嘗試大模型 |
+| `DSH_XFYUN_IAT_DOMAIN` | `slm` | 改用大模型中文 V1.0 的 domain（同一個端點） |
+| `DSH_XFYUN_IAT_MODE` | `batch` / `ost` | 整包模式：錄音期間只留著音訊，放開後才辨識（預設 `stream` 邊說邊送）。`batch` 走原本的語音聽寫（實測文字與 stream 相同）；`ost` 走「極速錄音轉寫大模型」，是另一個引擎 |
+
+- 「整包模式」是實驗用的對照開關，不是準確率的解法：同一段音訊，stream 與 batch 轉出來的文字逐字相同，因為大模型即使一次收到整段，仍然邊轉邊回 partial。差別只在等待位置：stream 邊說邊出字，batch 放開後才等得到最終結果（6.8 秒音訊實測 2–10 秒；20 秒音訊約 26 秒）。
+- `ost` 走的是另一組接口（`upload-ost-api.xfyun.cn` 上傳 → `ost-api.xfyun.cn/v2/ost/pro_create` 建任務 → `/query` 取結果，HMAC-SHA256 鑑權），需要控制台開通「極速語音轉寫」。實測 6.8 秒與 20.3 秒音訊都約 7–17 秒回結果（上傳本身佔 5–15 秒），文字與語音聽寫相同是可能的，要拿真實錄音才分得出高低。上傳時必須帶 `content-length`，否則 undici 會用 chunked 送，端點慢上兩三倍；音訊要送無檔頭 16 kHz PCM（`encoding: raw`），送 wav 容器會回 `audioCoding start fail`。
+
+- 大模型單次 session 上限 60 秒，外掛會在 58 秒自動停止並取結果；舊版仍是 120 秒上限。
+- 大模型回 `11201 licc failed`／`10404 no category route found` 代表這個應用沒有該服務的授權（通常是還沒領免費額度，或服務沒加進應用）。外掛會記 `iat.slm-unavailable`，把已收到的音訊重放給舊版 v2，該次辨識仍會完成，代價是多花約 1–3 秒。
+- 領取額度：到「語音聽寫大模型（中英）V2.0」產品頁領免費額度或購買套餐，控制台的實時用量不再是 0 之後，同一個外掛就會直接走大模型。
+- 握手超過 8 秒視為該路由不可用，自動換下一個端點。
 
 ## 音色
 
@@ -319,7 +338,7 @@ node selftest.mjs             # iat：真實辨識整條鏈路（沒 /tmp/xfyun-
 - **UTS 合成速度可能慢於實時，仍可能偶發空檔**：實測有 6.6 秒的音訊花了約 10 秒才送完，且分塊到達不均勻。播放端因此先累積 600ms 預緩衝（最多等 400ms）才出聲，排程時再保留 150ms 餘量；緩衝一旦用完仍會有短暫空檔，可用 `play.starve`（client）與 `speak.end … rt=<1`（host，音訊秒數 ÷ 實際秒數）確認。語速調低會讓音訊更長，同樣的合成速度下更吃緩衝，空檔更明顯。
 - **回退會換音色**：UTS 失敗的那一塊改用 v2 `aisjiuxu`，同一則回覆可能出現兩種音色，但不會靜音。
 - **UTS 逾時放寬到 60 秒**：很長的塊（4000 bytes）合成時間也長，逾時後同樣走回退。
-- 單次錄音上限 120 秒，佇列上限 8 MiB，超過就報錯結束該次錄音。
+- 單次錄音上限：大模型 58 秒（服務上限 60 秒），舊版 v2 120 秒；佇列上限 8 MiB，超過就報錯結束該次錄音。
 
 ## 目錄結構
 

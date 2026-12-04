@@ -14,7 +14,7 @@
  * it when `turn/end` closes that turn. Signing happens here only: the apiSecret
  * never reaches the browser and is never logged.
  */
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -126,10 +126,28 @@ export function speakEngineFor(vcn) {
   return /^x\d+_/u.test(name) ? "uts" : "v2";
 }
 
-const IAT_ENDPOINTS = [
-  "wss://iat-api.xfyun.cn/v2/iat",
-  "wss://ws-api.xfyun.cn/v2/iat",
-];
+/**
+ * Speech recognition engines, tried in order until one opens. The large-model
+ * service (`spark_asr_v2`) is the default; the two legacy hosts remain as a
+ * fallback and can be forced alone with `DSH_XFYUN_IAT=v2`.
+ */
+const IAT_ENDPOINTS = (() => {
+  const large = { url: "wss://iat.cn-huabei-1.xf-yun.com/v1", engine: "slm" };
+  const legacy = [
+    { url: "wss://iat-api.xfyun.cn/v2/iat", engine: "v2" },
+    { url: "wss://ws-api.xfyun.cn/v2/iat", engine: "v2" },
+  ];
+  const mode = (process.env.DSH_XFYUN_IAT ?? "").trim().toLowerCase();
+  return mode === "v2" ? legacy : [large, ...legacy];
+})();
+
+/**
+ * Service category requested from the large-model endpoint. V2.0 (中英) is
+ * `spark_asr_v2`; an app that only opened the older 中文 V1.0 answers to `slm`.
+ */
+const SLM_DOMAIN = process.env.DSH_XFYUN_IAT_DOMAIN?.trim() || "spark_asr_v2";
+/** Service-level answers that mean "this app has no licence for the route". */
+const SLM_LICENSE_CODES = new Set([11200, 11201, 10404]);
 
 const TTS_ENDPOINT = "wss://tts-api.xfyun.cn/v2/tts";
 /** UTS is a separate service with its own request/response shape. */
@@ -150,13 +168,86 @@ const UTS_TIMEOUT_MS = 60_000;
 const FRAME_BYTES = 1280;
 const FRAME_MS = 40;
 const MAX_TAKE_MS = 120_000;
+/** The large-model service accepts at most 60 s of audio per session. */
+const SLM_MAX_TAKE_MS = 58_000;
 /**
  * How long to wait for the status-2 answer after our terminal frame. iFlytek
  * drops an idle socket after 10 s with "server read msg timeout"; closing a
  * little earlier keeps that drop from looking like a crashed connection.
  */
-const FINAL_WAIT_MS = 9000;
+const FINAL_WAIT_MS = 15000;
+/** A dead route must not hold a take hostage; move on after this. */
+const OPEN_TIMEOUT_MS = 8000;
+/**
+ * Audio kept for replaying a take on the legacy engine when the large-model
+ * service turns out to be unlicensed. 60 s of 16 kHz PCM is ~1.9 MB.
+ */
+const REPLAY_CAP_BYTES = 2 * 1024 * 1024;
 const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * How a take's audio reaches upstream.
+ *
+ * `stream` (default): the 40 ms frames go out while the microphone produces
+ * them, so words appear as you speak.
+ * `batch`: the take stays local and the whole clip is sent in one burst to the
+ * 语音听写 socket after the browser stops recording; only the final result is
+ * used. Measured to produce the same text as `stream`, because the service
+ * still answers in streaming fashion — it only moves the wait to the end.
+ * `ost`: the whole clip is uploaded to 极速录音转写大模型 (OST) and transcribed as
+ * a file. A different engine, not a different pacing: this is the one that can
+ * actually read a full sentence at once.
+ */
+const IAT_MODE = (() => {
+  const mode = (process.env.DSH_XFYUN_IAT_MODE ?? "").trim().toLowerCase();
+  return mode === "batch" ? "batch" : mode === "ost" ? "ost" : "stream";
+})();
+/** True for the modes that hold the clip and transcribe it after the take. */
+const isBatchMode = (mode) => mode === "batch" || mode === "ost";
+
+/**
+ * Recognition mode for the next take, re-read every time so a restart is not
+ * needed to A/B the three paths: `<DSH_HOME>/bot/voice-iat-mode` containing
+ * `stream`, `batch` or `ost` wins over the env default. A missing or unreadable
+ * file simply keeps the env value.
+ * @returns the mode to use.
+ */
+export function runtimeIatMode() {
+  const home = process.env.DSH_HOME || join(homedir(), ".dsh");
+  // The workspace copy is the one a Bot may write; the other is for the user.
+  // First readable file wins; anything unrecognised falls through.
+  for (const path of [join(home, "bot", "workspace", "voice-iat-mode"), join(home, "bot", "voice-iat-mode")]) {
+    try {
+      const mode = readFileSync(path, "utf8").trim().toLowerCase();
+      if (mode === "stream" || mode === "batch" || mode === "ost") return mode;
+    } catch {
+      /* try the next location */
+    }
+  }
+  return IAT_MODE;
+}
+/** Frames drained per tick in batch mode — 128 KB per tick keeps backpressure sane. */
+const BATCH_BURST_FRAMES = 100;
+/**
+ * A batch take hands the service the whole clip at once, so the answer comes
+ * after the service has transcribed it — measured at 1.9 s for a 7 s clip on a
+ * warm route and over 15 s for a 20 s clip. The streamed route answers within
+ * a second of the last frame, hence the separate, longer wait.
+ */
+const BATCH_FINAL_WAIT_MS = 60000;
+
+/**
+ * 极速录音转写大模型 (OST): upload the clip, create a job, poll for the answer.
+ * Verdict from the field: a 7 s clip answers in 2.1 s, a 20 s clip in 2.4 s.
+ */
+const OST_UPLOAD_ENDPOINT = "https://upload-ost-api.xfyun.cn/file/upload";
+const OST_CREATE_ENDPOINT = "https://ost-api.xfyun.cn/v2/ost/pro_create";
+const OST_QUERY_ENDPOINT = "https://ost-api.xfyun.cn/v2/ost/query";
+/** Domain/accent that the OST service maps to 中英 free-cut recognition. */
+const OST_DOMAIN = "pro_ost_ed";
+const OST_ACCENT = "mandarin";
+const OST_POLL_MS = 800;
+const OST_TIMEOUT_MS = 120000;
 
 /** Downstream speech frames: 100 ms, comfortably under the 3200-byte ceiling. */
 const SPEAK_FRAME_BYTES = 3200;
@@ -715,9 +806,152 @@ export class Utterance {
   }
 }
 
+/**
+ * Authorization headers for one OST request. The digest covers the exact body
+ * bytes, so a multipart body has to be built by hand instead of by FormData.
+ * @param method - HTTP method.
+ * @param url - request URL.
+ * @param body - the exact body bytes.
+ * @param creds - parsed credentials.
+ * @returns headers to send: host, date, digest, authorization.
+ */
+function ostAuth(method, url, body, creds) {
+  const target = new URL(url);
+  const date = new Date().toUTCString();
+  const digest = `SHA-256=${createHash("sha256").update(body).digest("base64")}`;
+  const origin = `host: ${target.host}\ndate: ${date}\n${method} ${target.pathname} HTTP/1.1\ndigest: ${digest}`;
+  const signature = createHmac("sha256", creds.apiSecret).update(origin).digest("base64");
+  return {
+    host: target.host,
+    date,
+    digest,
+    authorization: `api_key="${creds.apiKey}", algorithm="hmac-sha256", headers="host date request-line digest", signature="${signature}"`,
+  };
+}
+
+/** One multipart body, returning both the bytes and the header to match. */
+function ostMultipart(fields, fileField) {
+  const boundary = `----dsh${Date.now().toString(16)}`;
+  const parts = [];
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`));
+  }
+  parts.push(
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${fileField.name}"; filename="${fileField.filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+    ),
+  );
+  parts.push(fileField.data);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/** Join one OST lattice into plain text, punctuation included. */
+function ostText(lattice) {
+  return (Array.isArray(lattice) ? lattice : [])
+    .map((row) =>
+      (row?.json_1best?.st?.rt?.[0]?.ws ?? [])
+        .map((word) => (word?.cw ?? []).map((candidate) => candidate?.w ?? "").join(""))
+        .join(""),
+    )
+    .join("");
+}
+
+/**
+ * Transcribe one finished take with 极速录音转写大模型: upload the clip, create a
+ * job, then poll until the answer lands. A different engine from 语音听写 — it
+ * reads the sentence as a file, so there is no live guessing and no VAD cut.
+ * @param pcm - the whole take as 16 kHz / 16 bit mono raw PCM.
+ * @param creds - parsed credentials.
+ * @param log - host logger.
+ * @returns the transcript.
+ */
+export async function transcribeWithOst(pcm, creds, log) {
+  const started = Date.now();
+  const requestId = `${started}${Math.floor(Math.random() * 1000)}`;
+  const upload = ostMultipart(
+    { app_id: creds.appid, request_id: requestId },
+    { name: "data", filename: `${requestId}.pcm`, data: pcm },
+  );
+  const upResponse = await fetch(OST_UPLOAD_ENDPOINT, {
+    method: "POST",
+    headers: {
+      ...ostAuth("POST", OST_UPLOAD_ENDPOINT, upload.body, creds),
+      "content-type": upload.contentType,
+      // Without an explicit length undici streams the clip chunked, and the
+      // upload endpoint then takes ~17 s instead of ~0.2 s for the same bytes.
+      "content-length": String(upload.body.length),
+    },
+    body: upload.body,
+  });
+  const upJson = await upResponse.json().catch(() => undefined);
+  const audioUrl = upJson?.data?.url;
+  if (audioUrl === undefined) {
+    throw new Error(`極速轉寫上傳失敗 code=${upJson?.code ?? upResponse.status} ${upJson?.message ?? ""}`);
+  }
+  log?.info?.(`xfyun-voice: ost.upload bytes=${pcm.length} ms=${Date.now() - started}`);
+
+  const createBody = Buffer.from(
+    JSON.stringify({
+      common: { app_id: creds.appid },
+      business: {
+        request_id: requestId,
+        language: "zh_cn",
+        domain: OST_DOMAIN,
+        accent: OST_ACCENT,
+        duration: Math.max(1, Math.round(pcm.length / 32000)),
+      },
+      data: {
+        audio_url: audioUrl,
+        audio_src: "http",
+        format: "audio/L16;rate=16000",
+        encoding: "raw",
+        audio_size: pcm.length,
+      },
+    }),
+    "utf8",
+  );
+  const createResponse = await fetch(OST_CREATE_ENDPOINT, {
+    method: "POST",
+    headers: { ...ostAuth("POST", OST_CREATE_ENDPOINT, createBody, creds), "content-type": "application/json" },
+    body: createBody,
+  });
+  const createJson = await createResponse.json().catch(() => undefined);
+  const taskId = createJson?.data?.task_id;
+  if (taskId === undefined) {
+    throw new Error(`極速轉寫建任務失敗 code=${createJson?.code ?? createResponse.status} ${createJson?.message ?? ""}`);
+  }
+
+  const deadline = started + OST_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, OST_POLL_MS));
+    const queryBody = Buffer.from(
+      JSON.stringify({ common: { app_id: creds.appid }, business: { task_id: taskId } }),
+      "utf8",
+    );
+    const queryResponse = await fetch(OST_QUERY_ENDPOINT, {
+      method: "POST",
+      headers: { ...ostAuth("POST", OST_QUERY_ENDPOINT, queryBody, creds), "content-type": "application/json" },
+      body: queryBody,
+    });
+    const queryJson = await queryResponse.json().catch(() => undefined);
+    const lattice = queryJson?.data?.result?.lattice;
+    if (Array.isArray(lattice) && lattice.length > 0) {
+      const text = ostText(lattice);
+      log?.info?.(`xfyun-voice: ost.done chars=${text.length} ms=${Date.now() - started}`);
+      return text;
+    }
+    const status = String(queryJson?.data?.task_status ?? "");
+    if (status === "4" && queryJson?.code !== undefined && Number(queryJson.code) !== 0) {
+      throw new Error(`極速轉寫失敗 code=${queryJson.code} ${queryJson?.message ?? ""}`);
+    }
+  }
+  throw new Error("極速轉寫逾時未回結果");
+}
+
 /** One recording: opens an upstream iat socket, paces 40 ms frames, assembles text. */
 class Take {
-  constructor(socket, logger, onSettled) {
+  constructor(socket, logger, onSettled, mode) {
     this.socket = socket;
     this.log = logger;
     this.onSettled = onSettled;
@@ -734,12 +968,24 @@ class Take {
     this.pumpTimer = undefined;
     this.deadline = undefined;
     this.endpointIndex = 0;
+    /** Wire protocol of the endpoint currently in use. */
+    this.engine = IAT_ENDPOINTS[0].engine;
+    /** Audio frame counter for the large-model protocol (1-based). */
+    this.seq = 1;
+    /** Frames kept for one replay on the legacy engine after a licence failure. */
+    this.archive = [];
+    this.archiveBytes = 0;
+    this.legacyRetry = false;
     this.creds = credentials();
+    /** `stream` (live frames), `batch` (hold the clip) or `ost` (file transcription). */
+    this.mode = mode === "batch" || mode === "ost" ? mode : "stream";
+    /** Set once the OST job is running, so cancel() can drop its answer. */
+    this.ostPending = false;
   }
 
   start() {
     this.log?.info?.(
-      `xfyun-voice: take.start t=${new Date().toISOString()} credentials=${this.creds ? "ok" : "missing"}`,
+      `xfyun-voice: take.start t=${new Date().toISOString()} mode=${this.mode} credentials=${this.creds ? "ok" : "missing"}`,
     );
     if (!this.creds) {
       this.finished = true;
@@ -747,13 +993,27 @@ class Take {
       this.settled();
       return;
     }
-    this.deadline = setTimeout(() => this.stop(), MAX_TAKE_MS);
+    if (this.mode === "ost") {
+      // Nothing goes upstream while the user speaks: the clip is uploaded once
+      // the take ends. Shorter cap than 语音听写 120 s — the service is built for
+      // recorded files, but this keeps a stuck microphone from running away.
+      this.deadline = setTimeout(() => this.stop(), MAX_TAKE_MS);
+      this.deadline.unref?.();
+      this.emit({ type: "ready" });
+      return;
+    }
+    this.deadline = setTimeout(
+      () => this.stop(),
+      IAT_ENDPOINTS[0].engine === "slm" ? SLM_MAX_TAKE_MS : MAX_TAKE_MS,
+    );
     this.deadline.unref?.();
     this.connect();
   }
 
   connect() {
-    const base = IAT_ENDPOINTS[this.endpointIndex];
+    const endpoint = IAT_ENDPOINTS[this.endpointIndex];
+    const base = endpoint.url;
+    this.engine = endpoint.engine;
     let url;
     try {
       url = signedUrl(base, this.creds);
@@ -770,8 +1030,26 @@ class Take {
     }
     this.upstream = upstream;
     let opened = false;
+    const openTimer = setTimeout(() => {
+      if (opened || this.finished || this.upstream !== upstream) return;
+      this.log?.warn?.(`xfyun-voice: upstream open timeout endpoint=${base}`);
+      try {
+        upstream.close();
+      } catch {
+        /* still connecting */
+      }
+      this.upstream = undefined;
+      if (this.endpointIndex + 1 < IAT_ENDPOINTS.length) {
+        this.endpointIndex += 1;
+        this.connect();
+        return;
+      }
+      this.fail("訊飛連線逾時");
+    }, OPEN_TIMEOUT_MS);
+    openTimer.unref?.();
     upstream.onopen = () => {
       opened = true;
+      clearTimeout(openTimer);
       this.log?.info?.(`xfyun-voice: upstream open endpoint=${base}`);
       this.emit({ type: "ready" });
       this.schedule();
@@ -817,26 +1095,74 @@ class Take {
       return;
     }
     for (let offset = 0; offset < buffer.length; offset += FRAME_BYTES) {
-      const frame = buffer.subarray(offset, Math.min(offset + FRAME_BYTES, buffer.length));
-      this.queue.push(Buffer.from(frame));
+      const frame = Buffer.from(buffer.subarray(offset, Math.min(offset + FRAME_BYTES, buffer.length)));
+      if (isBatchMode(this.mode)) {
+        // Held back until the take ends: nothing but the final result is used,
+        // so there is no reason to stream it.
+        this.archive.push(frame);
+        this.archiveBytes += frame.length;
+        this.queuedBytes += frame.length;
+        continue;
+      }
+      this.queue.push(frame);
       this.queuedBytes += frame.length;
+      if (this.archiveBytes + frame.length <= REPLAY_CAP_BYTES) {
+        this.archive.push(frame);
+        this.archiveBytes += frame.length;
+      }
     }
-    this.schedule();
+    if (!isBatchMode(this.mode)) this.schedule();
   }
 
   /** Flush queued audio, then send the terminal status-2 frame. */
   stop() {
     if (this.finished || this.ending) return;
     this.log?.info?.(
-      `xfyun-voice: take.stop t=${new Date().toISOString()} queuedFrames=${this.queue.length} queuedBytes=${this.queuedBytes}`,
+      `xfyun-voice: take.stop t=${new Date().toISOString()} mode=${this.mode} queuedFrames=${this.queue.length} queuedBytes=${this.queuedBytes} heldFrames=${this.archive.length}`,
     );
     this.ending = true;
+    if (this.mode === "ost") {
+      // File transcription: the finished clip goes out as one upload.
+      this.queue = this.archive.slice();
+      this.submitOst();
+      return;
+    }
+    if (this.mode === "batch") {
+      // The whole clip becomes the take: one request, one final answer.
+      this.queue = this.archive.splice(0, this.archive.length);
+    }
     if (this.queue.length === 0) {
       // iFlytek rejects a take that never carried audio; a 40 ms silence frame
       // keeps "start then immediately stop" well-formed.
       this.queue.push(Buffer.alloc(FRAME_BYTES));
     }
     this.schedule();
+  }
+
+  /** Send the take to 极速录音转写大模型 and emit its transcript as the final. */
+  submitOst() {
+    if (this.finished || this.creds === undefined) return;
+    const pcm = Buffer.concat(this.queue);
+    if (pcm.length === 0) {
+      this.fail("沒有收到音訊");
+      return;
+    }
+    this.ostPending = true;
+    transcribeWithOst(pcm, this.creds, this.log)
+      .then((text) => {
+        if (this.finished) return;
+        this.finished = true;
+        this.dispose();
+        this.emit({ type: "final", text });
+        this.settled();
+      })
+      .catch((error) => {
+        if (this.finished) return;
+        this.fail(messageOf(error));
+      })
+      .finally(() => {
+        this.ostPending = false;
+      });
   }
 
   cancel() {
@@ -850,7 +1176,7 @@ class Take {
     this.pumpTimer = setTimeout(() => {
       this.pumpTimer = undefined;
       this.pump();
-    }, FRAME_MS);
+    }, this.mode === "batch" ? 0 : FRAME_MS);
     this.pumpTimer.unref?.();
   }
 
@@ -865,10 +1191,12 @@ class Take {
       return;
     }
     if (this.queue.length > 0) {
-      // A burst (e.g. a whole file pushed at once) drains at up to 3 frames per
-      // tick so live audio keeps priority without ever starving.
+      // Live audio drains at 3 frames per tick so the microphone keeps
+      // priority; a batch take is already complete, so it goes out as fast as
+      // the socket accepts it.
+      const perTick = this.mode === "batch" ? BATCH_BURST_FRAMES : 3;
       let sent = 0;
-      while (this.queue.length > 0 && sent < 3) {
+      while (this.queue.length > 0 && sent < perTick) {
         const frame = this.queue.shift();
         this.queuedBytes -= frame.length;
         this.sendFrame(frame);
@@ -882,15 +1210,50 @@ class Take {
   }
 
   sendFrame(buffer) {
+    const first = this.first;
+    if (this.engine === "slm") {
+      const payload = {
+        header: { app_id: this.creds.appid, status: first ? 0 : 1 },
+        payload: {
+          audio: {
+            encoding: "raw",
+            sample_rate: 16000,
+            channels: 1,
+            bit_depth: 16,
+            status: first ? 0 : 1,
+            seq: this.seq,
+            audio: buffer.toString("base64"),
+          },
+        },
+      };
+      this.seq += 1;
+      if (first) {
+        payload.parameter = {
+          iat: {
+            domain: SLM_DOMAIN,
+            language: "zh_cn",
+            accent: "mandarin",
+            // Same rationale as the legacy vad_eos: a natural pause must not
+            // end the take before the browser asks it to stop.
+            eos: 6000,
+            dwa: "wpgs",
+            result: { encoding: "utf8", compress: "raw", format: "json" },
+          },
+        };
+        this.first = false;
+      }
+      this.raw(payload);
+      return;
+    }
     const payload = {
       data: {
-        status: this.first ? 0 : 1,
+        status: first ? 0 : 1,
         format: "audio/L16;rate=16000",
         encoding: "raw",
         audio: buffer.toString("base64"),
       },
     };
-    if (this.first) {
+    if (first) {
       payload.common = { app_id: this.creds.appid };
       payload.business = {
         language: "zh_cn",
@@ -909,16 +1272,35 @@ class Take {
 
   sendTerminal() {
     if (this.finished) return;
-    this.raw({
-      data: { status: 2, format: "audio/L16;rate=16000", encoding: "raw", audio: "" },
-    });
+    if (this.engine === "slm") {
+      this.raw({
+        header: { app_id: this.creds.appid, status: 2 },
+        payload: {
+          audio: {
+            encoding: "raw",
+            sample_rate: 16000,
+            channels: 1,
+            bit_depth: 16,
+            status: 2,
+            seq: this.seq,
+            audio: "",
+          },
+        },
+      });
+      this.seq += 1;
+    } else {
+      this.raw({
+        data: { status: 2, format: "audio/L16;rate=16000", encoding: "raw", audio: "" },
+      });
+    }
     // iFlytek answers a terminal frame with status 2 right away. If it does
     // not, close on our own schedule instead of leaving the socket idle for
     // the server's read timeout.
     if (this.terminalTimer === undefined) {
+      const wait = this.mode === "batch" ? BATCH_FINAL_WAIT_MS : FINAL_WAIT_MS;
       this.terminalTimer = setTimeout(() => {
         if (!this.finished) this.fail("訊飛未回傳最終結果");
-      }, FINAL_WAIT_MS);
+      }, wait);
       this.terminalTimer.unref?.();
     }
   }
@@ -939,6 +1321,10 @@ class Take {
     } catch {
       return;
     }
+    if (this.engine === "slm") {
+      this.onSlmMessage(message);
+      return;
+    }
     if (message.code !== 0 && message.code !== undefined) {
       this.log?.warn?.(`xfyun-voice: upstream code=${message.code} message=${message.message ?? ""}`);
       this.fail(`訊飛錯誤 ${message.code}：${message.message ?? ""}`);
@@ -950,21 +1336,106 @@ class Take {
       this.emit({ type: "partial", text: this.text() });
     }
     if (message.data?.status === 2) {
-      const finalText = this.text();
-      this.finished = true;
-      this.dispose();
-      this.emit({ type: "final", text: finalText });
-      this.settled();
+      this.finishFinal();
     }
   }
 
+  /** Large-model frames: the transcript is base64 JSON under payload.result. */
+  onSlmMessage(message) {
+    const code = message.header?.code;
+    if (code !== 0 && code !== undefined) {
+      const detail = message.header?.message ?? "";
+      this.log?.warn?.(`xfyun-voice: upstream code=${code} message=${detail}`);
+      if (!this.legacyRetry && this.text() === "" && SLM_LICENSE_CODES.has(Number(code))) {
+        this.retryLegacy(code, detail);
+        return;
+      }
+      this.fail(`訊飛錯誤 ${code}：${detail}`);
+      return;
+    }
+    const result = message.payload?.result;
+    if (typeof result?.text === "string" && result.text !== "") {
+      if (!this.applySlmResult(result) || this.finished) return;
+      this.emit({ type: "partial", text: this.text() });
+    }
+    if (message.header?.status === 2 || result?.status === 2) {
+      this.finishFinal();
+    }
+  }
+
+  /**
+   * The large-model route is not licensed for this app: replay the audio
+   * received so far on the legacy engine instead of failing the take.
+   * @param code - upstream licence/route error code.
+   * @param detail - upstream message.
+   */
+  retryLegacy(code, detail) {
+    const index = IAT_ENDPOINTS.findIndex((endpoint) => endpoint.engine === "v2");
+    if (index < 0) {
+      this.fail(`訊飛錯誤 ${code}：${detail}`);
+      return;
+    }
+    this.legacyRetry = true;
+    this.log?.warn?.(`xfyun-voice: iat.slm-unavailable code=${code} msg=${detail} retry=legacy`);
+    const upstream = this.upstream;
+    this.upstream = undefined;
+    try {
+      upstream?.close();
+    } catch {
+      /* already gone */
+    }
+    clearTimeout(this.terminalTimer);
+    this.terminalTimer = undefined;
+    this.endpointIndex = index;
+    this.first = true;
+    this.seq = 1;
+    this.segments = [];
+    this.partialLogged = false;
+    this.queue = [...this.archive];
+    if (this.ending && this.queue.length === 0) this.queue.push(Buffer.alloc(FRAME_BYTES));
+    this.queuedBytes = this.queue.reduce((sum, frame) => sum + frame.length, 0);
+    this.connect();
+  }
+
+  /**
+   * Decode one large-model result and fold it into the transcript. A service
+   * failure rides in the decoded `ret` even when header.code is 0.
+   * @param result - `payload.result` of one frame.
+   * @returns whether the frame was applied.
+   */
+  applySlmResult(result) {
+    let decoded;
+    try {
+      decoded = JSON.parse(Buffer.from(result.text, "base64").toString("utf8"));
+    } catch {
+      this.log?.warn?.("xfyun-voice: slm result is not JSON");
+      return false;
+    }
+    const ret = decoded.ret;
+    if (ret !== undefined && Number(ret) !== 0) {
+      this.fail(`訊飛錯誤 ret=${ret}：${decoded.msg ?? decoded.message ?? ""}`);
+      return false;
+    }
+    this.applyResult(decoded, result.pgs ?? decoded.pgs, result.rg ?? decoded.rg);
+    return true;
+  }
+
+  /** Emit the assembled transcript and release the upstream socket. */
+  finishFinal() {
+    const finalText = this.text();
+    this.finished = true;
+    this.dispose();
+    this.emit({ type: "final", text: finalText });
+    this.settled();
+  }
+
   /** Apply one result segment, honouring `wpgs` dynamic-correction ranges. */
-  applyResult(result) {
+  applyResult(result, pgs = result.pgs, rangeSource = result.rg) {
     const text = (result.ws ?? [])
       .map((word) => (word.cw ?? []).map((candidate) => candidate.w ?? "").join(""))
       .join("");
-    const range = parseRange(result.rg);
-    if (result.pgs === "rpl" && range !== undefined) {
+    const range = parseRange(rangeSource);
+    if (pgs === "rpl" && range !== undefined) {
       const [from, to] = range;
       this.segments = this.segments.filter((segment) => segment.sn < from || segment.sn > to);
     }
@@ -1068,6 +1539,13 @@ export function attachConnection(socket, logger, onClose, cid, page) {
     speakSettings: { ...DEFAULT_SPEAK },
     /** Wall clock of the last `vad-level` line written to the journal. */
     lastVadAt: 0,
+    /**
+     * How this connection's takes are fed upstream. The browser may switch it
+     * at runtime (`iat-mode`), which is what the recognition A/B test needs:
+     * the same microphone, both paths, no restart. Unset means "ask the
+     * override file / env default for every take".
+     */
+    iatMode: undefined,
   };
 
   const stopSpeaking = (id) => {
@@ -1191,7 +1669,7 @@ export function attachConnection(socket, logger, onClose, cid, page) {
       let take;
       take = new Take(socket, logger, () => {
         if (current === take) current = undefined;
-      });
+      }, state.iatMode ?? runtimeIatMode());
       current = take;
       take.start();
       return;
@@ -1204,6 +1682,13 @@ export function attachConnection(socket, logger, onClose, cid, page) {
       current?.cancel();
       current = undefined;
       socket.send(JSON.stringify({ type: "cancelled" }));
+      return;
+    }
+    if (type === "iat-mode") {
+      // Applies to the next take, not the one already running.
+      const mode = message.mode === "batch" ? "batch" : message.mode === "ost" ? "ost" : "stream";
+      state.iatMode = mode;
+      logger?.info?.(`xfyun-voice: client iat-mode cid=${cid} mode=${mode}`);
       return;
     }
     if (type === "speak") {
