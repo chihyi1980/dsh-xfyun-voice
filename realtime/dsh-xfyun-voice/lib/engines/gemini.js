@@ -145,6 +145,8 @@ export class GeminiEngine {
     this.hearing = "";
     /** Function call ids already dispatched. */
     this.dispatched = new Set();
+    /** Latest Live `usageMetadata` reported by the server; absent until it sends one. */
+    this.usageMetadata = undefined;
   }
 
   /** Open the socket and send the session setup. */
@@ -336,6 +338,12 @@ export class GeminiEngine {
   }
 
   handle(message) {
+    // Live reports token usage separately from the transcript; keep only the
+    // numeric metadata for the host's usage ledger.
+    const reportedUsage = message?.usageMetadata ?? message?.serverContent?.usageMetadata;
+    if (reportedUsage !== null && typeof reportedUsage === "object") {
+      this.usageMetadata = { ...(this.usageMetadata ?? {}), ...reportedUsage };
+    }
     if (message?.setupComplete !== undefined) {
       this.ready = true;
       this.logger?.info?.(`xfyun-voice: gemini.open model=${this.model} voice=${this.voice}`);

@@ -1,0 +1,1 @@
+- insert: [{ id: gemini-usage, name: "dsh-gemini-usage", config: { usageFile: "", monthlyLimitSeconds: 0 } }]

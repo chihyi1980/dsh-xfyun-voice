@@ -1,0 +1,10 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="18" cy="18" r="13" stroke="url(#gemini-usage-ring)" stroke-width="2.2" />
+  <path d="M11.5 18H14L15.5 14.5L17.5 22L19.5 12.5L21 18H24.5" stroke="url(#gemini-usage-ring)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+  <defs>
+    <linearGradient id="gemini-usage-ring" x1="8" y1="8" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4FC3B5" />
+      <stop offset="1" stop-color="#3F77D8" />
+    </linearGradient>
+  </defs>
+</svg>

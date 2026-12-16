@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "Gemini 用量",
+    "description": "在設定頁新增 Gemini 用量區塊，顯示本機 host 記錄的 Gemini Live 本月通話時數、通話次數、今日用量與最近紀錄。資料來自 append-only ledger（$DSH_HOME/bot/usage/gemini-live.jsonl，可用 DSH_GEMINI_USAGE_FILE 覆蓋），由 dsh-xfyun-voice 的 Gemini engine 寫入，不是 Google 官方帳單。第一階段只顯示每月上限，不強制斷線。"
+  },
+  "nav": "Gemini 用量",
+  "monthTitle": "本月通話時數",
+  "callsLabel": "本月通話次數",
+  "todayLabel": "今日",
+  "activeLabel": "進行中通話",
+  "seconds": "秒",
+  "none": "無",
+  "dailyTitle": "近 31 天每日通話時數",
+  "recentTitle": "最近紀錄",
+  "noRecords": "無紀錄",
+  "loading": "載入中…",
+  "loadFailed": "無法讀取用量資料",
+  "monthlyLimit": "本月上限",
+  "sourceNote": "資料來源：本機 host 記帳（ledger 檔），非 Google 官方帳單。"
+}

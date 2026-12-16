@@ -16,6 +16,7 @@
     "lib/index.js",
     "lib/client.js",
     "lib/realtime.js",
+    "lib/usage-ledger.js",
     "lib/ws-lite.js",
     "lib/engines/contract.js",
     "lib/engines/index.js",

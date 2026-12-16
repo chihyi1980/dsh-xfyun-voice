@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "Gemini usage",
+    "description": "Adds a Gemini usage section to Settings showing the host's locally recorded Gemini Live call time, call count, today's usage, and recent sessions. Reads the append-only ledger at $DSH_HOME/bot/usage/gemini-live.jsonl (override with DSH_GEMINI_USAGE_FILE); the data comes from the dsh-xfyun-voice Gemini engine, not from official Google billing. Monthly limits are display-only in this phase and are not enforced."
+  },
+  "nav": "Gemini usage",
+  "monthTitle": "Call time this month",
+  "callsLabel": "Calls this month",
+  "todayLabel": "Today",
+  "activeLabel": "Active call",
+  "seconds": "s",
+  "none": "None",
+  "dailyTitle": "Daily call time (last 31 days)",
+  "recentTitle": "Recent calls",
+  "noRecords": "No records",
+  "loading": "Loading…",
+  "loadFailed": "Could not load usage data",
+  "monthlyLimit": "Monthly limit",
+  "sourceNote": "Source: local host ledger, not official Google billing."
+}

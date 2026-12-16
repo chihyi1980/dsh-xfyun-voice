@@ -18,8 +18,10 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { acceptWebSocket } from "./ws-lite.js";
 import { API_RATE, REALTIME_VOICE, createEngine, engineKinds, realtimeEnabled } from "./realtime.js";
+import { createUsageLedger } from "./usage-ledger.js";
 
 /** Route as seen by the DSH listener; nginx already strips the `/b/main/` prefix. */
 export const ROUTE_PATH = "/xfyun-voice/ws";
@@ -299,6 +301,8 @@ const REALTIME_SUMMARY_CHARS = 400;
 const REALTIME_TOOL_TIMEOUT_MS = 600_000;
 /** Silence this long gets one spoken "still looking" line, call still pending. */
 const REALTIME_PROGRESS_MS = 20_000;
+/** Gemini Live usage heartbeat cadence, so a killed host loses at most this much. */
+const USAGE_HEARTBEAT_MS = 30_000;
 /** Monotonic short id per accepted connection (`c1`, `c2`, …), for the journal. */
 let connectionSeq = 0;
 
@@ -1671,6 +1675,64 @@ export function attachConnection(socket, logger, onClose, cid, page) {
    */
   const realtimeSpeech = { id: undefined };
 
+  /** Gemini Live usage ledger for this connection (only gemini sessions write). */
+  const usageLedger = createUsageLedger({ logger });
+  /** Currently open Gemini usage session, if any. */
+  let usageSession;
+
+  const endUsageSession = () => {
+    const session = usageSession;
+    usageSession = undefined;
+    session?.finish();
+  };
+
+  /**
+   * Begin accounting one Gemini Live session. Elapsed time uses the monotonic
+   * `performance.now()` clock, so a wall-clock jump cannot corrupt it.
+   * @param engine - engine id (always `"gemini"` in phase one).
+   * @param bridge - GeminiEngine whose byte counters and usageMetadata we read.
+   * @returns `{ finish() }`.
+   */
+  const beginUsageSession = (engine, bridge) => {
+    const startedAt = performance.now();
+    const bytesOf = (name) => {
+      const value = bridge?.[name];
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+    };
+    const usageMetadata = () =>
+      bridge?.usageMetadata !== null && typeof bridge?.usageMetadata === "object"
+        ? bridge.usageMetadata
+        : undefined;
+    const snapshot = (elapsedSec) => {
+      const record = {
+        engine,
+        cid,
+        elapsedSec,
+        micBytes: bytesOf("micBytes"),
+        audioBytes: bytesOf("audioBytes"),
+      };
+      const metadata = usageMetadata();
+      if (metadata !== undefined) record.usageMetadata = metadata;
+      return record;
+    };
+    usageLedger.start({ engine, cid, elapsedSec: 0, micBytes: 0, audioBytes: 0 });
+    const timer = setInterval(() => {
+      const elapsedSec = Math.round(((performance.now() - startedAt) / 1000) * 1000) / 1000;
+      usageLedger.heartbeat(snapshot(elapsedSec));
+    }, USAGE_HEARTBEAT_MS);
+    timer.unref?.();
+    let finished = false;
+    return {
+      finish() {
+        if (finished) return;
+        finished = true;
+        clearInterval(timer);
+        const elapsedSec = Math.round(((performance.now() - startedAt) / 1000) * 1000) / 1000;
+        usageLedger.end(snapshot(elapsedSec));
+      },
+    };
+  };
+
   const startRealtimeSpeech = () => {
     if (realtimeSpeech.id !== undefined) return;
     const id = randomUUID();
@@ -1697,7 +1759,8 @@ export function attachConnection(socket, logger, onClose, cid, page) {
   /** Open this connection's model session, once. */
   const openRealtime = () => {
     if (state.realtime !== undefined) return state.realtime;
-    const bridge = createEngine(realtimeEngine, {
+    const engineKind = realtimeEngine;
+    const bridge = createEngine(engineKind, {
       // Credentials and default voice are the adapter's business, so adding a
       // provider never touches this file. Only an explicit override crosses over,
       // because a voice name means nothing to another provider.
@@ -1740,9 +1803,15 @@ export function attachConnection(socket, logger, onClose, cid, page) {
       onTranscript: ({ role, text }) => {
         logger?.info?.(`xfyun-voice: realtime.transcript cid=${cid} role=${role} chars=${text.length}`);
       },
+      onOpen: () => {
+        if (engineKind !== "gemini") return;
+        endUsageSession();
+        usageSession = beginUsageSession(engineKind, bridge);
+      },
       onClose: () => {
         if (state.realtime === bridge) state.realtime = undefined;
         endRealtimeSpeech();
+        endUsageSession();
       },
       onError: (error) => {
         socket.send(JSON.stringify({ type: "realtime-error", message: messageOf(error) }));
@@ -1763,6 +1832,7 @@ export function attachConnection(socket, logger, onClose, cid, page) {
     state.realtimeTimer = undefined;
     state.realtimeProgress = undefined;
     endRealtimeSpeech();
+    endUsageSession();
     bridge?.close();
   };
 
@@ -1829,6 +1899,7 @@ export function attachConnection(socket, logger, onClose, cid, page) {
     state.pendingSpeak = undefined;
     stopSpeaking();
     closeRealtime();
+    usageLedger.close();
   };
 
   socket.handlers.onText = (raw) => {

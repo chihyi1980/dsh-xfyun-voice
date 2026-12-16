@@ -64,13 +64,18 @@ cp -r realtime/dsh-xfyun-voice "$PROFILE_DIR/node_modules/"
 │   ├── selftest-speak.mjs
 │   ├── selftest.mjs
 │   └── dsh-xfyun-voice/
-└── realtime/           # 即時語音版（完整說明見 realtime/README.md）
-    ├── README.md
-    ├── selftest-realtime.mjs
-    ├── selftest-gemini.mjs
-    ├── voice-samples.mjs
-    └── dsh-xfyun-voice/
+├── realtime/           # 即時語音版（完整說明見 realtime/README.md）
+│   ├── README.md
+│   ├── selftest-realtime.mjs
+│   ├── selftest-gemini.mjs
+│   ├── voice-samples.mjs
+│   └── dsh-xfyun-voice/
+└── usage/              # Gemini Live 用量外掛（完整說明見 usage/dsh-gemini-usage/README.md）
+    ├── selftest-usage.mjs
+    └── dsh-gemini-usage/
 ```
+
+`realtime/` 的 Gemini 引擎會把每次通話的秒數寫進 append-only ledger（`$DSH_HOME/bot/usage/gemini-live.jsonl`）；`usage/dsh-gemini-usage` 在設定頁顯示本月通話時數等統計，資料來自本機記帳，不是 Google 官方帳單。
 
 ## selftest
 
@@ -79,6 +84,7 @@ cd iflytek && node selftest.mjs          # iat 端到端
 cd iflytek && node selftest-speak.mjs    # tts / 自動朗讀 / 回退
 cd realtime && node selftest-realtime.mjs
 cd realtime && node selftest-gemini.mjs
+cd usage && node selftest-usage.mjs      # 用量記帳聚合（離線）
 ```
 
 沒有憑證時相關測試會 `SKIP` 並以 0 結束，不會吐一串 FAIL。

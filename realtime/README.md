@@ -49,6 +49,17 @@ xfyun-voice: listening on /xfyun-voice/ws realtime=1 engine=gemini
 
 憑證：`OPENAI_API_KEY` / `GEMINI_API_KEY`，讀 `DSH_SECRET_<NAME>` 或 `$DSH_HOME/bot/secrets.json`。由各自的 adapter 自己解析，host 不碰。
 
+## 用量記錄
+
+沒有 Google 官方的餘額／花費 API，所以 Gemini Live 的通話時數由 host 自己記在 append-only JSONL ledger：
+
+- 預設路徑：`$DSH_HOME/bot/usage/gemini-live.jsonl`（未設 `DSH_HOME` 時是 `~/.dsh/bot/usage/gemini-live.jsonl`）；可用環境變數 `DSH_GEMINI_USAGE_FILE` 覆蓋。
+- 只記 `engine=gemini` 的 session；OpenAI engine 不寫。
+- session 成功開啟（`setupComplete` / `onOpen`）寫一筆 `start`，每 30 秒寫一筆 `heartbeat`，結束（`realtime-stop`、斷線、`detach`）時寫一筆 `end`。時間用 monotonic clock（`performance.now()`）計。
+- 每行欄位只允許：`type`（`start`／`heartbeat`／`end`）、`ts`（ISO 字串）、`engine`、`cid`、`elapsedSec`、`micBytes`、`audioBytes`，以及 Gemini 真的回傳 `usageMetadata` 時才有的 `promptTokenCount`／`candidatesTokenCount`／`totalTokenCount`（沒有就不出現）。
+- 不寫逐字稿、音訊內容、金鑰或使用者說的話。所有寫檔錯誤都只記 warn，不會中斷語音。
+- 已知限制：通話中途 host 被強制終止時，該通話只會留到最後一筆 `heartbeat` 的累計，沒有 `end`。
+
 ## 介面
 
 作曲家右側只有一顆波浪按鈕：按一下開始通話，再按一下掛斷。它取代了 ds-bot 內建的 `VoiceMode`（`.bt-voice` 被 CSS 隱藏），因為那個在 Linux 上用瀏覽器 `speechSynthesis` 唸，實質上是空的。
@@ -122,6 +133,7 @@ realtime/
         ├── index.js          # host：路由、session、turn/end → 工具結果、打斷
         ├── client.js         # web client：通話鍵、麥克風、播放、VAD
         ├── realtime.js       # 相容 shim（舊 import 用）
+        ├── usage-ledger.js   # Gemini Live 用量 ledger（append-only JSONL）
         ├── ws-lite.js        # 最小 RFC 6455（含 client 模式，可帶 Auth 標頭）
         └── engines/
             ├── contract.js
