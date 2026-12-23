@@ -299,8 +299,14 @@ const REALTIME_SUMMARY_CHARS = 400;
  * 90 s release fired two seconds before the answer arrived).
  */
 const REALTIME_TOOL_TIMEOUT_MS = 600_000;
-/** Silence this long gets one spoken "still looking" line, call still pending. */
-const REALTIME_PROGRESS_MS = 20_000;
+/**
+ * Silence this long gets one spoken "still looking" line, call still pending.
+ *
+ * Shorter than it used to be (20 s): the model no longer says a filler before
+ * the tool call, so without this the user would hear dead air from the moment
+ * they stop talking until the agent answers.
+ */
+const REALTIME_PROGRESS_MS = 8_000;
 /** Gemini Live usage heartbeat cadence, so a killed host loses at most this much. */
 const USAGE_HEARTBEAT_MS = 30_000;
 /** Monotonic short id per accepted connection (`c1`, `c2`, …), for the journal. */
